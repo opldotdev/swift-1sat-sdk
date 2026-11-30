@@ -587,6 +587,81 @@ final class SyncAddressesTests: XCTestCase {
         )
     }
 
+    /// A BSV-21 output holding 2 sats or more is still a token: filed in `bsv21`, never in the
+    /// deposit basket, where `sweepDeposit` would spend it as plain BSV and burn the token. Covers
+    /// the owner's P2PKH before the envelope and after it.
+    func test_aBsv21OnMoreThanOneSatIsFiledAsATokenNotAsFunds() async throws {
+        let identity = try ActionVectors.identity()
+        let address = try DepositAddresses.address(identity: identity, index: 0)
+        let tokenID = ActionVectors.tokenID
+        let json = #"{"p":"bsv-20","op":"transfer","id":"\#(tokenID)","amt":"1500"}"#
+        let ownerFirst = try Inscription.fromText(
+            json, contentType: "application/bsv-20", scriptPrefix: try p2pkh(address)
+        ).lock()
+        let envelopeFirst = try BSV21.transfer(tokenID: tokenID, amount: "1500")
+            .lock(lockingScript: try p2pkh(address))
+
+        for lock in [ownerFirst, envelopeFirst] {
+            let requests = try await syncOne(
+                identity: identity,
+                output: TransactionOutput(satoshis: 1_000, lockingScript: lock),
+                assets: StubAssets(token: DepositTokenDetails(symbol: "TEST", decimals: 2, icon: "_1"))
+            )
+            let request = try XCTUnwrap(requests.first)
+            XCTAssertEqual(request.outputs.count, 1)
+            XCTAssertEqual(request.description, "Received 15 TEST")
+            XCTAssertEqual(request.labels, ["bsv21 \(tokenID)"])
+            let filed = try insertion(request.outputs[0])
+            XCTAssertEqual(filed.basket, OneSatConstants.bsv21Basket)
+            XCTAssertEqual(filed.tags.first, "bsv21:\(tokenID)")
+        }
+    }
+
+    /// Tick-based BSV-20 is never filed, on 1 sat or more, so `sweepDeposit` cannot spend it as
+    /// fee. The output stays on chain untouched.
+    func test_aTickBsv20IsNeverFiledAsFunds() async throws {
+        let identity = try ActionVectors.identity()
+        let address = try DepositAddresses.address(identity: identity, index: 0)
+        let json = #"{"p":"bsv-20","op":"transfer","tick":"PEPE","amt":"100"}"#
+        let ownerFirst = try Inscription.fromText(
+            json, contentType: "application/bsv-20", scriptPrefix: try p2pkh(address)
+        ).lock()
+        let envelopeFirst = try BSV20.transfer(tick: "PEPE", amount: "100")
+            .lock(lockingScript: try p2pkh(address))
+
+        for lock in [ownerFirst, envelopeFirst] {
+            for satoshis: UInt64 in [1, 1_000] {
+                let requests = try await syncOne(
+                    identity: identity,
+                    output: TransactionOutput(satoshis: satoshis, lockingScript: lock),
+                    assets: NoAssets()
+                )
+                XCTAssertTrue(requests.isEmpty, "a \(satoshis)-sat BSV-20 must not be internalized")
+            }
+        }
+    }
+
+    /// Runs one sync over a transaction with a single output and returns what it internalized.
+    private func syncOne(
+        identity: PrivateKey,
+        output: TransactionOutput,
+        assets: any DepositAssetSource
+    ) async throws -> [WalletInternalizeActionRequest] {
+        let tx = Transaction(version: 1, inputs: [], outputs: [output], lockTime: 0)
+        let (txid, bytes) = try plainBEEF([tx])
+        let internalizer = CapturingInternalizer()
+        _ = try await SyncAddresses.execute(
+            try context(identity: identity, services: HeightServices(height: 100)),
+            internalizer: internalizer,
+            beef: FixedBeef(bytes: bytes),
+            syncSource: FixedSync(outputs: [SyncOutput(outpoint: "\(txid).0", score: 90)]),
+            assets: assets,
+            store: MemoryStore(),
+            request: SyncAddresses.Request()
+        )
+        return await internalizer.requests
+    }
+
     /// `TwetchIndexer` runs before `FundIndexer`: a Twetch NFT owned by a deposit address is filed
     /// in `twetch` with its tags, never in the deposit basket that `sweepDeposit` spends.
     func test_aTwetchNFTIsFiledInTheTwetchBasketNotAsFunds() async throws {

@@ -13,6 +13,8 @@ import OneSatSweep
 /// What arrived at a deposit address, filed the way `@1sat/actions` `internalizeBeef` files it
 /// after the `@1sat/wallet` indexers have parsed the transaction:
 ///
+/// - a BSV-20/BSV-21 inscription is checked first, on any number of sats: BSV-21 is filed as below
+///   and tick-based BSV-20 is left on chain, so neither can be swept as plain BSV;
 /// - plain BSV (`FundIndexer`, 2 sats or more) goes to `1sat-deposit` for `sweepDeposit`;
 /// - a 1-sat ordinal (`OriginIndexer`) goes to `1sat`, or `opns` when its origin is an OpNS name,
 ///   with BRC-147 tags and customInstructions; a transfer's origin is read from OrdFS, and a
@@ -82,7 +84,11 @@ enum DepositIndex {
                 parts.append("Twetch NFT")
                 continue
             }
-            let inscription = output.satoshis == 1 ? Inscription.decode(script) : nil
+            // A BSV-20 or BSV-21 inscription is a token however many sats it sits on, so it is
+            // never filed as plain BSV, where `sweepDeposit` would spend it and burn the token.
+            let decoded = Inscription.decode(script)
+            let isToken = output.satoshis >= 1 && decoded?.contentType == "application/bsv-20"
+            let inscription = output.satoshis == 1 || isToken ? decoded : nil
             guard let ownerHash = owner(script, inscription: inscription),
                   let derivation = derived.first(where: { $0.publicKeyHash == ownerHash })
             else { continue }
@@ -90,24 +96,10 @@ enum DepositIndex {
             let outpoint = "\(txid).\(vout)"
             let mapTags = mapNameTags(script)
 
-            if output.satoshis >= 2 {
-                // `FundIndexer` → plain deposit branch of `buildInternalizeOutput`.
-                indexed.outputs.append(try insertion(
-                    vout: vout,
-                    basket: OneSatConstants.depositBasket,
-                    tags: [idTag],
-                    customInstructions: try CustomInstructions(
-                        protocolID: derivation.protocolID,
-                        keyID: derivation.keyID,
-                        counterparty: .self
-                    ).encoded(includeSelfCounterparty: true)
-                ))
-                sats &+= output.satoshis
-                continue
-            }
-            guard output.satoshis == 1 else { continue }
-
-            if let token = inscription.flatMap({ _ in BSV21.decode(script) }) {
+            if isToken {
+                // Tick-based BSV-20 is left on chain: `OriginIndexer` skips it, and TS files it in
+                // the deposit basket, where `sweepDeposit` would spend the token as fee.
+                guard let token = BSV21.decode(script) else { continue }
                 let filed = try await bsv21(
                     token,
                     outpoint: "\(txid)_\(vout)",
@@ -126,9 +118,23 @@ enum DepositIndex {
                 if !labels.contains(filed.label) { labels.append(filed.label) }
                 continue
             }
-            // `OriginIndexer` leaves tick-based BSV-20 alone. TS then files the sat in the deposit
-            // basket, where `sweepDeposit` would spend the token as fee; it is left out here.
-            if inscription?.contentType == "application/bsv-20" { continue }
+
+            if output.satoshis >= 2 {
+                // `FundIndexer` → plain deposit branch of `buildInternalizeOutput`.
+                indexed.outputs.append(try insertion(
+                    vout: vout,
+                    basket: OneSatConstants.depositBasket,
+                    tags: [idTag],
+                    customInstructions: try CustomInstructions(
+                        protocolID: derivation.protocolID,
+                        keyID: derivation.keyID,
+                        counterparty: .self
+                    ).encoded(includeSelfCounterparty: true)
+                ))
+                sats &+= output.satoshis
+                continue
+            }
+            guard output.satoshis == 1 else { continue }
 
             if spends == nil {
                 spends = try await loadSpends(tx, graph: graph, assets: assets)
