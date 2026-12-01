@@ -1,0 +1,65 @@
+{
+  "source": "b-open-io/sigma-auth tests/conformance/vectors/brc169-aliases.json (BRC-169 \u00a75.5, Appendix A.5)",
+  "vectors": [
+    {
+      "name": "appendix-a5",
+      "alias": "lkup",
+      "domain": "lkup.net",
+      "certifier": "0371f0ec5992a9d38e09fe528e367890969c66eaebdb01b4d35a2fc0d61251b3f9",
+      "fields": [
+        "65636f73797374656d2d616c696173",
+        "31",
+        "6c6b7570",
+        "6c6b75702e6e6574",
+        "0371f0ec5992a9d38e09fe528e367890969c66eaebdb01b4d35a2fc0d61251b3f9",
+        "304402207fbf1a6b98a115d3677bc25989aaaf625a56d0eb6410ac3ce2cb051976cd043b02204873d2a51cda0e13a9f8637bc75bfaedfbee03401dc002d82c6f3be7bc86896c"
+      ],
+      "signatureValid": true
+    },
+    {
+      "name": "wrong-certifier-key",
+      "alias": "lkup",
+      "domain": "lkup.net",
+      "certifier": "03df23a0a1bdf3135f9ec918bfc28e3d82b80ee7855e72a83c4b67a601270859d3",
+      "fields": [
+        "65636f73797374656d2d616c696173",
+        "31",
+        "6c6b7570",
+        "6c6b75702e6e6574",
+        "03df23a0a1bdf3135f9ec918bfc28e3d82b80ee7855e72a83c4b67a601270859d3",
+        "304402207fbf1a6b98a115d3677bc25989aaaf625a56d0eb6410ac3ce2cb051976cd043b02204873d2a51cda0e13a9f8637bc75bfaedfbee03401dc002d82c6f3be7bc86896c"
+      ],
+      "signatureValid": false
+    },
+    {
+      "name": "domain-edited-after-signing",
+      "alias": "lkup",
+      "domain": "nexus.example",
+      "certifier": "0371f0ec5992a9d38e09fe528e367890969c66eaebdb01b4d35a2fc0d61251b3f9",
+      "fields": [
+        "65636f73797374656d2d616c696173",
+        "31",
+        "6c6b7570",
+        "6e657875732e6578616d706c65",
+        "0371f0ec5992a9d38e09fe528e367890969c66eaebdb01b4d35a2fc0d61251b3f9",
+        "304402207fbf1a6b98a115d3677bc25989aaaf625a56d0eb6410ac3ce2cb051976cd043b02204873d2a51cda0e13a9f8637bc75bfaedfbee03401dc002d82c6f3be7bc86896c"
+      ],
+      "signatureValid": false
+    },
+    {
+      "name": "second-ecosystem-claims-the-same-alias",
+      "alias": "lkup",
+      "domain": "nexus.example",
+      "certifier": "03df23a0a1bdf3135f9ec918bfc28e3d82b80ee7855e72a83c4b67a601270859d3",
+      "fields": [
+        "65636f73797374656d2d616c696173",
+        "31",
+        "6c6b7570",
+        "6e657875732e6578616d706c65",
+        "03df23a0a1bdf3135f9ec918bfc28e3d82b80ee7855e72a83c4b67a601270859d3",
+        "304402200d94182fd36343a9b5105e1ca13e1771be1f768813db4fc2bac5da6da12833460220507f81c62ec77baa5e6e572f2ab09ad49e3e067ccb54f00ec1a4d56b77cbe39e"
+      ],
+      "signatureValid": true
+    }
+  ]
+}
