@@ -145,13 +145,33 @@ public struct ScannedOutput: Equatable, Sendable {
 /// source for a sweep that could hold assets.
 public protocol AssetScanner: Sendable {
     func scan(address: String) async throws -> [ScannedOutput]
+    /// ``scan(address:)``, telling `progress` how far it has got, for a screen that shows it live.
+    func scan(
+        address: String, progress: (@Sendable (AssetScanProgress) -> Void)?
+    ) async throws -> [ScannedOutput]
     /// Twetch NFTs held by `address`, which the indexer keeps out of ``scan(address:)``.
     func twetchNFTs(address: String) async throws -> [ScannedOutput]
 }
 
 extension AssetScanner {
+    /// A scanner that can't report progress scans without it.
+    public func scan(
+        address: String, progress: (@Sendable (AssetScanProgress) -> Void)?
+    ) async throws -> [ScannedOutput] {
+        try await scan(address: address)
+    }
+
     /// A scanner that can't list Twetch NFTs reports none; ``OneSatScanner`` lists them.
     public func twetchNFTs(address: String) async throws -> [ScannedOutput] { [] }
+}
+
+/// How far the scan of one address has got.
+public enum AssetScanProgress: Sendable, Equatable {
+    /// The indexer listed these outputs. Their kinds come from the indexer's tags: their scripts
+    /// are not read yet, so a RUN or untagged Twetch output can still read as a coin here.
+    case listed([ScannedOutput])
+    /// `read` of the `total` source transactions behind those outputs have been read.
+    case reading(read: Int, total: Int)
 }
 
 /// The split a sweep produces: what moves now, and what stays.

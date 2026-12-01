@@ -31,7 +31,17 @@ public struct OneSatScanner: AssetScanner {
         self.limit = limit
     }
 
+    /// Source transactions read at once. An address with hundreds of outputs was read one round
+    /// trip at a time, which held an import's review for minutes.
+    static let concurrentSourceReads = 12
+
     public func scan(address: String) async throws -> [ScannedOutput] {
+        try await scan(address: address, progress: nil)
+    }
+
+    public func scan(
+        address: String, progress: (@Sendable (AssetScanProgress) -> Void)?
+    ) async throws -> [ScannedOutput] {
         // The address parse is a probe: its failure is reported below with the address.
         guard limit > 0, (try? Address(address)) != nil else {
             OneSatLog.error(
@@ -65,7 +75,8 @@ public struct OneSatScanner: AssetScanner {
             )
             throw AssetScannerError.unreadableResponse
         }
-        return try await resolve(scanned)
+        progress?(.listed(scanned))
+        return try await resolve(scanned, progress: progress)
     }
 
     /// Twetch NFTs (twonks) held by an address. The indexer lists them under `twetch:<address>`,
@@ -99,43 +110,53 @@ public struct OneSatScanner: AssetScanner {
             )
             throw AssetScannerError.unreadableResponse
         }
-        return try await resolve(found)
+        return try await resolve(found, progress: nil)
     }
 
-    /// Reads each output's locking script from its source transaction (fetched once per txid),
-    /// checking that the indexer's row matches the transaction.
-    private func resolve(_ scanned: [ScannedOutput]) async throws -> [ScannedOutput] {
+    /// Reads each output's locking script from its source transaction (fetched once per txid,
+    /// up to ``concurrentSourceReads`` at a time), checking that the indexer's row matches the
+    /// transaction.
+    private func resolve(
+        _ scanned: [ScannedOutput], progress: (@Sendable (AssetScanProgress) -> Void)?
+    ) async throws -> [ScannedOutput] {
+        var txids: [String] = []
+        var seen = Set<String>()
+        for output in scanned where seen.insert(output.txid).inserted {
+            txids.append(output.txid)
+        }
+        let bodies = try await sourceTransactions(txids, progress: progress)
+
         var transactions: [String: Transaction] = [:]
         var runTransactions: Set<String> = []
+        for txid in txids {
+            guard let body = bodies[txid] else {
+                OneSatLog.error(
+                    "OneSatScanner.scan: no source transaction was read for \(txid)",
+                    category: "OneSatSweep"
+                )
+                throw AssetScannerError.unreadableResponse
+            }
+            let transaction = try Transaction(bytes: body, limits: Sweep.defaultLimits)
+            guard try transaction.transactionID(limits: Sweep.defaultLimits).displayHex == txid else {
+                OneSatLog.error(
+                    "OneSatScanner.scan: the 1Sat indexer's source transaction for \(txid) hashes to another txid",
+                    category: "OneSatSweep"
+                )
+                throw AssetScannerError.unreadableResponse
+            }
+            transactions[txid] = transaction
+            // `scan.ts` `detectRunTransactions`: any output of the source starting with the
+            // RUN prefix holds back its funding outputs. A failed fetch already throws above;
+            // TS would sweep such an output, we do not.
+            if transaction.outputs.contains(where: { ScannedOutput.hasRunPrefix($0.lockingScript.bytes) }) {
+                runTransactions.insert(txid)
+            }
+        }
+
         var resolved: [ScannedOutput] = []
         for output in scanned {
-            let transaction: Transaction
-            if let cached = transactions[output.txid] {
-                transaction = cached
-            } else {
-                // Matches BeefClient.getRawTx in @1sat/client.
-                let sourceURL = baseURL.appendingPathComponent("1sat/beef/\(output.txid)/tx")
-                let (sourceStatus, sourceBody) = try await http.get(sourceURL)
-                guard (200..<300).contains(sourceStatus) else {
-                    throw AssetScannerError.http(
-                        "OneSatScanner.scan source transaction", url: sourceURL, status: sourceStatus, body: sourceBody
-                    )
-                }
-                transaction = try Transaction(bytes: sourceBody, limits: Sweep.defaultLimits)
-                guard try transaction.transactionID(limits: Sweep.defaultLimits).displayHex == output.txid else {
-                    OneSatLog.error(
-                        "OneSatScanner.scan: the 1Sat indexer's source transaction for \(output.txid) hashes to another txid",
-                        category: "OneSatSweep"
-                    )
-                    throw AssetScannerError.unreadableResponse
-                }
-                transactions[output.txid] = transaction
-                // `scan.ts` `detectRunTransactions`: any output of the source starting with the
-                // RUN prefix holds back its funding outputs. A failed fetch already throws above;
-                // TS would sweep such an output, we do not.
-                if transaction.outputs.contains(where: { ScannedOutput.hasRunPrefix($0.lockingScript.bytes) }) {
-                    runTransactions.insert(output.txid)
-                }
+            guard let transaction = transactions[output.txid] else {
+                throw AssetScannerError.unreadableResponse
             }
             guard transaction.outputs.indices.contains(Int(output.vout)) else {
                 OneSatLog.error(
@@ -159,6 +180,44 @@ public struct OneSatScanner: AssetScanner {
             ))
         }
         return resolved
+    }
+
+    /// The raw bytes of each transaction in `txids`, read concurrently. The first failed read
+    /// throws and cancels the rest.
+    private func sourceTransactions(
+        _ txids: [String], progress: (@Sendable (AssetScanProgress) -> Void)?
+    ) async throws -> [String: [UInt8]] {
+        guard !txids.isEmpty else { return [:] }
+        progress?(.reading(read: 0, total: txids.count))
+        return try await withThrowingTaskGroup(of: (String, [UInt8]).self) { group in
+            var pending = txids[...]
+            for _ in 0..<min(Self.concurrentSourceReads, txids.count) {
+                if let txid = pending.popFirst() {
+                    group.addTask { try await self.sourceTransaction(txid) }
+                }
+            }
+            var bodies: [String: [UInt8]] = [:]
+            while let read = try await group.next() {
+                bodies[read.0] = read.1
+                progress?(.reading(read: bodies.count, total: txids.count))
+                if let txid = pending.popFirst() {
+                    group.addTask { try await self.sourceTransaction(txid) }
+                }
+            }
+            return bodies
+        }
+    }
+
+    /// `GET {base}/1sat/beef/{txid}/tx`, as `BeefClient.getRawTx` in `@1sat/client` reads it.
+    private func sourceTransaction(_ txid: String) async throws -> (String, [UInt8]) {
+        let sourceURL = baseURL.appendingPathComponent("1sat/beef/\(txid)/tx")
+        let (status, body) = try await http.get(sourceURL)
+        guard (200..<300).contains(status) else {
+            throw AssetScannerError.http(
+                "OneSatScanner.scan source transaction", url: sourceURL, status: status, body: body
+            )
+        }
+        return (txid, body)
     }
 
     /// Parses the SSE stream into outputs.
