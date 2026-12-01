@@ -16,7 +16,7 @@ import ToolboxStorage
 /// `frontend/src/mine.ts` does it (`mineName`, `mineStatus`, `mineRefund`, `atomicBeefFromJob`,
 /// `internalizeMint`, `internalizeRefund`).
 ///
-/// The service runs on the site's own origin: `GET /price` is open, every `/jobs` route is
+/// The service runs at `mint.1sat.name`, not the site: `GET /price` is open, every `/jobs` route is
 /// BRC-103 authenticated, and `POST /jobs` is paid with BRC-105. A job's id is its payment's txid.
 public struct NameMiningJob: Equatable, Sendable, Decodable {
     public enum State: String, Equatable, Sendable, Decodable {
