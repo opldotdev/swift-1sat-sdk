@@ -202,7 +202,9 @@ public enum NameMiningError: Error, Equatable, Sendable, LocalizedError {
 /// The 1sat.name job API. GETs of `/price` go over `http`; every `/jobs` call over `session`,
 /// which must be an `AuthenticatedSession` to the same origin as `baseURL`.
 public struct NameMiningClient: Sendable {
-    public static let defaultBaseURL = URL(string: "https://1sat.name")!
+    /// The orchestrator, as the 1sat.name site's own build calls it. `https://1sat.name` is only
+    /// the site: it answers every API path with its page, so price and sign-in fail there.
+    public static let defaultBaseURL = URL(string: "https://mint.1sat.name")!
     static let category = "OneSatActions"
     static let service = "1sat.name"
 
