@@ -136,6 +136,77 @@ final class OneSatScannerTests: XCTestCase {
         XCTAssertEqual(paths[1], "/1sat/beef/\(txid)/tx")
     }
 
+    /// Every source transaction is read once, several at a time, and the scan reports what the
+    /// indexer listed before it reads them, then each read as it lands.
+    func test_sourcesAreReadOnceEachAndProgressIsReported() async throws {
+        let script = try Script.payToPublicKeyHash(
+            Address(address).publicKeyHash, maximumByteCount: 10_000
+        )
+        var raws: [String: [UInt8]] = [:]
+        var rows = ""
+        for amount in [UInt64(1_000), 2_000, 3_000] {
+            let source = Transaction(version: 1, inputs: [], outputs: [
+                TransactionOutput(satoshis: amount, lockingScript: script),
+                TransactionOutput(satoshis: 1, lockingScript: script),
+            ], lockTime: 0)
+            let txid = try source.transactionID(limits: Sweep.defaultLimits).displayHex
+            raws["/1sat/beef/\(txid)/tx"] = try source.serialized(limits: Sweep.defaultLimits)
+            rows += """
+                event: txo
+                data: {"outpoint":"\(txid).0","satoshis":\(amount),"events":[]}
+
+                event: txo
+                data: {"outpoint":"\(txid).1","satoshis":1,"events":["origin:\(txid)_1"]}
+
+
+                """
+        }
+        rows += """
+            event: done
+            data: {}
+
+            """
+        let http = RoutedHTTP(stream: Array(rows.utf8), raws: raws)
+        let seen = ProgressLog()
+        let outputs = try await OneSatScanner(http: http).scan(address: address) { seen.append($0) }
+
+        XCTAssertEqual(outputs.map(\.satoshis), [1_000, 1, 2_000, 1, 3_000, 1], "outputs keep the listing's order")
+        XCTAssertEqual(outputs.filter { $0.kind == .fundable }.count, 3)
+        XCTAssertEqual(outputs.filter { $0.kind == .ordinal }.count, 3)
+        let paths = await http.paths
+        XCTAssertEqual(paths.filter { $0.hasSuffix("/tx") }.sorted(), raws.keys.sorted(), "each source read once")
+
+        let events = seen.events
+        guard case .listed(let listed) = events.first else {
+            return XCTFail("the listing comes first: \(events)")
+        }
+        XCTAssertEqual(listed.count, 6)
+        XCTAssertEqual(events.dropFirst().first, .reading(read: 0, total: 3))
+        XCTAssertEqual(events.last, .reading(read: 3, total: 3))
+    }
+
+    private final class ProgressLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: [AssetScanProgress] = []
+        func append(_ event: AssetScanProgress) { lock.withLock { stored.append(event) } }
+        var events: [AssetScanProgress] { lock.withLock { stored } }
+    }
+
+    private actor RoutedHTTP: HTTPGet {
+        let stream: [UInt8]
+        let raws: [String: [UInt8]]
+        private(set) var paths: [String] = []
+
+        init(stream: [UInt8], raws: [String: [UInt8]]) { self.stream = stream; self.raws = raws }
+
+        func get(_ url: URL) async throws -> (status: Int, body: [UInt8]) {
+            paths.append(url.path)
+            if url.path.hasSuffix("/txos") { return (200, stream) }
+            guard let raw = raws[url.path] else { return (404, []) }
+            return (200, raw)
+        }
+    }
+
     func test_plainFundingRowWithoutEventsResolvesAndRemainsFundable() async throws {
         let script = try Script.payToPublicKeyHash(
             Address(address).publicKeyHash, maximumByteCount: 10_000
