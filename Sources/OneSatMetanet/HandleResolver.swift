@@ -254,28 +254,55 @@ public struct HandleResolver: Sendable {
         }
     }
 
+    /// What fetching a claimed domain's manifest gave.
+    enum ManifestRead: Equatable, Sendable {
+        case found([UInt8])
+        /// The domain answered 404 or 410: it has no manifest, so its claim does not count.
+        case missing
+        /// The fetch failed or the domain answered something else. Its claim may still be valid.
+        case unreachable
+    }
+
     /// Picks the domain from valid claims, oldest first. More than one domain is a conflict.
+    /// A claim older than the winner whose domain could not be read refuses the alias, so a
+    /// newer claim can't take it over while the older domain is briefly down.
     static func choose(
         alias: String,
         claims: [EcosystemAlias.Claim],
         budget: Duration = .seconds(10),
-        manifest: (String) async -> [UInt8]?
+        manifest: (String) async -> ManifestRead
     ) async throws -> (domain: String, manifest: [UInt8]) {
         let deadline = ContinuousClock.now.advanced(by: budget)
-        var fetched: [String: [UInt8]?] = [:]
+        var fetched: [String: ManifestRead] = [:]
+        var unreachable: [String] = []
         var candidates: [(domain: String, manifest: [UInt8])] = []
         for claim in claims.sorted(by: EcosystemAlias.Claim.isOlder) {
             if candidates.contains(where: { $0.domain == claim.domain }) { continue }
-            let body: [UInt8]?
+            let read: ManifestRead
             if let known = fetched[claim.domain] {
-                body = known
+                read = known
             } else {
                 guard ContinuousClock.now < deadline else { throw HandleAliasError.timedOut(alias: alias) }
-                body = await manifest(claim.domain)
-                fetched[claim.domain] = .some(body)
+                read = await manifest(claim.domain)
+                fetched[claim.domain] = read
             }
-            guard let body, Self.manifest(body, lists: alias, certifier: claim.certifier) else { continue }
-            candidates.append((claim.domain, body))
+            switch read {
+            case .missing:
+                continue
+            case .unreachable:
+                if candidates.isEmpty, !unreachable.contains(claim.domain) { unreachable.append(claim.domain) }
+                continue
+            case .found(let body):
+                guard Self.manifest(body, lists: alias, certifier: claim.certifier) else { continue }
+                if let domain = unreachable.first {
+                    OneSatLog.error(
+                        "HandleResolver: \(alias) has an older claim by \(domain), whose manifest could not be read",
+                        category: Self.logCategory
+                    )
+                    throw HandleAliasError.unreachable(alias: alias, domain: domain)
+                }
+                candidates.append((claim.domain, body))
+            }
         }
         if candidates.count > 1 {
             let domains = candidates.map(\.domain)
@@ -285,7 +312,10 @@ public struct HandleResolver: Sendable {
             )
             throw HandleAliasError.conflict(alias: alias, domains: domains)
         }
-        guard let chosen = candidates.first else { throw HandleAliasError.noValidClaim(alias: alias) }
+        guard let chosen = candidates.first else {
+            if let domain = unreachable.first { throw HandleAliasError.unreachable(alias: alias, domain: domain) }
+            throw HandleAliasError.noValidClaim(alias: alias)
+        }
         return chosen
     }
 
@@ -299,18 +329,18 @@ public struct HandleResolver: Sendable {
         return aliases.contains { $0 as? String == alias }
     }
 
-    private static func aliasManifest(of domain: String, fetch: Fetch) async -> [UInt8]? {
-        guard let url = URL(string: "https://\(domain)/manifest.json"), isPublicHTTPS(url) else { return nil }
+    private static func aliasManifest(of domain: String, fetch: Fetch) async -> ManifestRead {
+        guard let url = URL(string: "https://\(domain)/manifest.json"), isPublicHTTPS(url) else { return .missing }
         do {
             let answer = try await fetch(url)
             guard (200..<300).contains(answer.status) else {
                 _ = failure("alias manifest", url: url, status: answer.status, body: answer.body, domain: domain)
-                return nil
+                return answer.status == 404 || answer.status == 410 ? .missing : .unreachable
             }
-            return answer.body
+            return .found(answer.body)
         } catch {
             OneSatLog.error(error, "HandleResolver alias manifest \(domain)", category: logCategory)
-            return nil
+            return .unreachable
         }
     }
 

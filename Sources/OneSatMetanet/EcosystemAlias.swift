@@ -249,6 +249,8 @@ public enum HandleAliasError: Error, Equatable, Sendable, LocalizedError {
     case tooManyClaims(alias: String)
     /// Checking the claimed domains took too long.
     case timedOut(alias: String)
+    /// An older claim's domain could not be read, so a newer claim is not trusted.
+    case unreachable(alias: String, domain: String)
 
     public var errorDescription: String? {
         switch self {
@@ -258,6 +260,7 @@ public enum HandleAliasError: Error, Equatable, Sendable, LocalizedError {
             "More than one service claims @\(alias): \(domains.joined(separator: ", "))"
         case .tooManyClaims(let alias): "@\(alias) has too many claims to check"
         case .timedOut(let alias): "Checking @\(alias) took too long"
+        case .unreachable(let alias, let domain): "Couldn't reach \(domain) to check @\(alias)"
         }
     }
 }

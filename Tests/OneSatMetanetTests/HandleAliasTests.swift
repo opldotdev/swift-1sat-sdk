@@ -135,7 +135,7 @@ final class HandleAliasTests: XCTestCase {
             Self.claim("a.com", certifier: "02aa", height: 9),
         ]
         await assertAliasError(.conflict(alias: "x", domains: ["a.com", "b.com"])) {
-            _ = try await HandleResolver.choose(alias: "x", claims: claims) { manifests[$0] }
+            _ = try await HandleResolver.choose(alias: "x", claims: claims) { manifests[$0].map { .found($0) } ?? .missing }
         }
     }
 
@@ -149,7 +149,32 @@ final class HandleAliasTests: XCTestCase {
             Self.claim("a.com", certifier: "02aa", height: .max),
             Self.claim("a.com", certifier: "02aa", height: 5),
         ]
-        let chosen = try await HandleResolver.choose(alias: "x", claims: claims) { manifests[$0] }
+        let chosen = try await HandleResolver.choose(alias: "x", claims: claims) { manifests[$0].map { .found($0) } ?? .missing }
+        XCTAssertEqual(chosen.domain, "a.com")
+    }
+
+    func test_anUnreachableOlderClaimRefusesANewerOne() async throws {
+        let manifests: [String: [UInt8]] = ["b.com": try Self.manifest(trustKey: "02bb", aliases: ["x"])]
+        let claims = [
+            Self.claim("a.com", certifier: "02aa", height: 5),
+            Self.claim("b.com", certifier: "02bb", height: 9),
+        ]
+        await assertAliasError(.unreachable(alias: "x", domain: "a.com")) {
+            _ = try await HandleResolver.choose(alias: "x", claims: claims) {
+                manifests[$0].map { .found($0) } ?? .unreachable
+            }
+        }
+    }
+
+    func test_anUnreachableNewerClaimDoesNotBlockTheOldest() async throws {
+        let manifests: [String: [UInt8]] = ["a.com": try Self.manifest(trustKey: "02aa", aliases: ["x"])]
+        let claims = [
+            Self.claim("b.com", certifier: "02bb", height: 9),
+            Self.claim("a.com", certifier: "02aa", height: 5),
+        ]
+        let chosen = try await HandleResolver.choose(alias: "x", claims: claims) {
+            manifests[$0].map { .found($0) } ?? .unreachable
+        }
         XCTAssertEqual(chosen.domain, "a.com")
     }
 
