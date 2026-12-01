@@ -230,7 +230,7 @@ final class NameMiningTests: XCTestCase {
         let price = try await client.price()
         XCTAssertEqual(price, NameMiningPrice(priceSats: 10_000, maxNameLength: 64))
         let urls = await http.urls
-        XCTAssertEqual(urls, ["GET https://1sat.name/price"])
+        XCTAssertEqual(urls, ["GET https://mint.1sat.name/price"])
         let signed = await peer.requests
         XCTAssertTrue(signed.isEmpty)
     }
@@ -276,7 +276,7 @@ final class NameMiningTests: XCTestCase {
     // MARK: - Refusals
 
     func test_eachRefusalMapsToItsError() {
-        let url = URL(string: "https://1sat.name/jobs")!
+        let url = URL(string: "https://mint.1sat.name/jobs")!
         func map(_ status: Int, _ body: String) -> NameMiningError {
             NameMiningClient.refusal(status: status, body: Array(body.utf8), operation: "test", method: "POST", url: url)
         }
@@ -329,7 +329,7 @@ final class NameMiningTests: XCTestCase {
         let created = await payer.createActions
         XCTAssertEqual(created.count, 1)
         XCTAssertEqual(created.first?.outputs?.map(\.satoshis), [1000])
-        XCTAssertEqual(created.first?.description, "Payment for request to https://1sat.name")
+        XCTAssertEqual(created.first?.description, "Payment for request to https://mint.1sat.name")
 
         let payment = try await XCTUnwrapAsync(await seen.payment)
         XCTAssertEqual(payment.satoshisRequired, 1000)

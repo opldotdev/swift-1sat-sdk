@@ -16,7 +16,7 @@ import ToolboxStorage
 /// `frontend/src/mine.ts` does it (`mineName`, `mineStatus`, `mineRefund`, `atomicBeefFromJob`,
 /// `internalizeMint`, `internalizeRefund`).
 ///
-/// The service runs on the site's own origin: `GET /price` is open, every `/jobs` route is
+/// The service runs at `mint.1sat.name`, not the site: `GET /price` is open, every `/jobs` route is
 /// BRC-103 authenticated, and `POST /jobs` is paid with BRC-105. A job's id is its payment's txid.
 public struct NameMiningJob: Equatable, Sendable, Decodable {
     public enum State: String, Equatable, Sendable, Decodable {
@@ -202,7 +202,9 @@ public enum NameMiningError: Error, Equatable, Sendable, LocalizedError {
 /// The 1sat.name job API. GETs of `/price` go over `http`; every `/jobs` call over `session`,
 /// which must be an `AuthenticatedSession` to the same origin as `baseURL`.
 public struct NameMiningClient: Sendable {
-    public static let defaultBaseURL = URL(string: "https://1sat.name")!
+    /// The orchestrator, as the 1sat.name site's own build calls it. `https://1sat.name` is only
+    /// the site: it answers every API path with its page, so price and sign-in fail there.
+    public static let defaultBaseURL = URL(string: "https://mint.1sat.name")!
     static let category = "OneSatActions"
     static let service = "1sat.name"
 
