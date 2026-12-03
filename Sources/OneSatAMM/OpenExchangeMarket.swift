@@ -272,7 +272,7 @@ public struct OpenExchangeCandle: Equatable, Sendable {
     public let trades: Double
 
     static func readRows(
-        _ body: [UInt8], url: String, timeframe: OpenExchangeCandleTimeframe
+        _ body: [UInt8], url: String, timeframe: OpenExchangeCandleTimeframe, from: Int64, to: Int64
     ) throws -> [OpenExchangeCandle] {
         guard let json = String(bytes: body, encoding: .utf8) else {
             throw OpenExchangeError.failed("GET \(url): candle response is not UTF-8")
@@ -309,12 +309,16 @@ public struct OpenExchangeCandle: Equatable, Sendable {
         guard case .array(let rows) = value else {
             throw OpenExchangeError.failed("GET \(url): expected a top-level JSON array of candles")
         }
-        return try rows.compactMap { try read($0, integerLiterals: integerLiterals, timeframe: timeframe) }
+        let firstBucket = from - from % Int64(timeframe.milliseconds)
+        return try rows.compactMap {
+            try read($0, integerLiterals: integerLiterals, timeframe: timeframe, firstBucket: Double(firstBucket), to: Double(to))
+        }
     }
 
     /// Skip rows with a missing price or start.
     private static func read(
-        _ r: JSONValue, integerLiterals: [String], timeframe: OpenExchangeCandleTimeframe
+        _ r: JSONValue, integerLiterals: [String], timeframe: OpenExchangeCandleTimeframe,
+        firstBucket: Double, to: Double
     ) throws -> OpenExchangeCandle? {
         guard case .object = r else { return nil }
         func price(_ key: String) throws -> AMMPricePair? {
@@ -341,12 +345,26 @@ public struct OpenExchangeCandle: Equatable, Sendable {
         guard t.truncatingRemainder(dividingBy: timeframe.milliseconds) == 0 else {
             throw OpenExchangeError.failed("Candle t: expected alignment to \(timeframe.rawValue)")
         }
+        guard t >= firstBucket, t < to else {
+            throw OpenExchangeError.failed("Candle t: expected a bucket in the requested window")
+        }
         let volumeSats = try amount(r["volumeSats"], field: "volumeSats")
         let volumeTokens = try amount(r["volumeTokens"], field: "volumeTokens")
         guard let volumeSats, let volumeTokens else {
             throw OpenExchangeError.failed("Candle: expected volumeSats and volumeTokens")
         }
-        let trades = try r["n"]?.int.map { try exactInteger(integerLiterals[$0], field: "n") } ?? 0
+        guard volumeSats >= 0, volumeTokens >= 0 else {
+            throw OpenExchangeError.failed("Candle: expected nonnegative volumeSats and volumeTokens")
+        }
+        let trades: Double
+        if let count = r["n"] {
+            guard let index = count.int else {
+                throw OpenExchangeError.failed("Candle n: expected an exact nonnegative integer")
+            }
+            trades = try exactInteger(integerLiterals[index], field: "n")
+        } else {
+            trades = 0
+        }
         return OpenExchangeCandle(
             t: t, open: open, high: high, low: low, close: close,
             volumeSats: volumeSats, volumeTokens: volumeTokens,
@@ -416,7 +434,7 @@ extension OpenExchange {
                 Self.logHTTP("candles", url: url, status: response.statusCode, body: response.body)
                 throw OpenExchangeError.failed("GET \(url): \(response.statusCode) \(Self.preview(response.body))")
             }
-            return try OpenExchangeCandle.readRows(response.body, url: url, timeframe: timeframe)
+            return try OpenExchangeCandle.readRows(response.body, url: url, timeframe: timeframe, from: from, to: to)
         } catch {
             throw OpenExchangeError.of(error)
         }

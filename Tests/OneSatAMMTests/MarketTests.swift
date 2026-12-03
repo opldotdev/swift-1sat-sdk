@@ -581,7 +581,7 @@ final class OpenExchangeMarketReadTests: XCTestCase {
                 low: AMMPricePair(sats: 90, tokens: 50), close: AMMPricePair(sats: 110, tokens: 50),
                 volumeSats: 9_007_199_254_741_193, volumeTokens: 9_007_199_254_741_195, trades: 3
             ),
-            // A row without `n` counts 0 trades (`int`), as TS reads it.
+            // An absent trade count defaults to zero.
             OpenExchangeCandle(
                 t: 1_793_000_100_000, open: AMMPricePair(sats: 110, tokens: 50), high: AMMPricePair(sats: 110, tokens: 50),
                 low: AMMPricePair(sats: 110, tokens: 50), close: AMMPricePair(sats: 110, tokens: 50),
@@ -640,6 +640,9 @@ final class OpenExchangeMarketReadTests: XCTestCase {
             (1, 1, "300000", "-1", "Candle n: expected an exact nonnegative integer"),
             (1, 1, "300000", "1e-400", "Candle n: expected an exact nonnegative integer"),
             (1, 1, "300000", "9007199254740993", "Candle n: expected an exact nonnegative integer"),
+            (1, 1, "300000", #""3""#, "Candle n: expected an exact nonnegative integer"),
+            (1, 1, "300000", "true", "Candle n: expected an exact nonnegative integer"),
+            (1, 1, "300000", "null", "Candle n: expected an exact nonnegative integer"),
         ]
         for (sats, tokens, t, n, message) in cases {
             await http.json(url, """
@@ -651,6 +654,29 @@ final class OpenExchangeMarketReadTests: XCTestCase {
                 XCTFail("Expected \(message)")
             } catch {
                 XCTAssertEqual(error as? OpenExchangeError, .failed(message))
+            }
+        }
+    }
+
+    func testCandlesValidatesResponseWindow() async throws {
+        let http = StubHTTP()
+        let url = "https://swap.example/@\(T)/amm/candles?tf=1m"
+        let exchange = try OpenExchange(origin: "https://swap.example", http: http)
+        let fields = #""o":{"sats":1,"tokens":1},"h":{"sats":1,"tokens":1},"l":{"sats":1,"tokens":1},"c":{"sats":1,"tokens":1},"volumeSats":0,"volumeTokens":0"#
+
+        await http.json("\(url)&from=1&to=60000", "[{\"t\":0,\(fields)}]")
+        let candles = try await exchange.candles(T, timeframe: .oneMinute, from: 1, to: 60_000)
+        XCTAssertEqual(candles.map(\.t), [0])
+        XCTAssertEqual(candles.map(\.trades), [0])
+
+        let outside: [(Int64, Int64, Int)] = [(1, 60_000, 60_000), (60_001, 120_000, 0)]
+        for (from, to, start) in outside {
+            await http.json("\(url)&from=\(from)&to=\(to)", "[{\"t\":\(start),\(fields)}]")
+            do {
+                _ = try await exchange.candles(T, timeframe: .oneMinute, from: from, to: to)
+                XCTFail("Expected bucket \(start) outside [\(from), \(to)) to fail the read")
+            } catch {
+                XCTAssertEqual(error as? OpenExchangeError, .failed("Candle t: expected a bucket in the requested window"))
             }
         }
     }
@@ -716,6 +742,26 @@ final class OpenExchangeMarketReadTests: XCTestCase {
                 XCTFail("Expected volumeSats \(volume) to fail the read")
             } catch {
                 XCTAssertEqual(error as? OpenExchangeError, .failed("Candle volumeSats: expected a decimal integer"))
+            }
+        }
+    }
+
+    func testCandlesRejectsNegativeVolume() async throws {
+        let http = StubHTTP()
+        let url = "https://swap.example/@\(T)/amm/candles?tf=1m&from=0&to=60000"
+        let exchange = try OpenExchange(origin: "https://swap.example", http: http)
+        let negative = ["-1", #""-1""#]
+        let cases = negative.map { ($0, "1") } + negative.map { ("1", $0) }
+        for (sats, tokens) in cases {
+            await http.json(url, """
+            [{"t":0,"o":{"sats":1,"tokens":1},"h":{"sats":1,"tokens":1},
+              "l":{"sats":1,"tokens":1},"c":{"sats":1,"tokens":1},"volumeSats":\(sats),"volumeTokens":\(tokens)}]
+            """)
+            do {
+                _ = try await exchange.candles(T, timeframe: .oneMinute, from: 0, to: 60_000)
+                XCTFail("Expected negative volume to fail the read for volumeSats=\(sats), volumeTokens=\(tokens)")
+            } catch {
+                XCTAssertEqual(error as? OpenExchangeError, .failed("Candle: expected nonnegative volumeSats and volumeTokens"))
             }
         }
     }
