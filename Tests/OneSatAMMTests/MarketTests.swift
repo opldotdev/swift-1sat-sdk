@@ -844,6 +844,38 @@ final class OpenExchangeMarketReadTests: XCTestCase {
         ))
     }
 
+    /// A huge exponent is refused before it is expanded, so a short literal can't allocate
+    /// an enormous number.
+    func testCandlesRejectsAmountExponentBeyond78Digits() {
+        for volume in ["1e1000000000", "1e78", "12e77"] {
+            let body = """
+            [{"t":0,"o":{"sats":1,"tokens":1},"h":{"sats":1,"tokens":1},
+              "l":{"sats":1,"tokens":1},"c":{"sats":1,"tokens":1},"volumeSats":\(volume),"volumeTokens":1}]
+            """
+            XCTAssertThrowsError(try OpenExchangeCandle.readRows(
+                Array(body.utf8), url: "https://swap.example", timeframe: .oneMinute, from: 0, to: 60_000
+            ), "volumeSats \(volume)")
+        }
+        let body = """
+        [{"t":0,"o":{"sats":1,"tokens":1},"h":{"sats":1,"tokens":1},
+          "l":{"sats":1,"tokens":1},"c":{"sats":1,"tokens":1},"volumeSats":1e77,"volumeTokens":1}]
+        """
+        XCTAssertEqual(
+            try OpenExchangeCandle.readRows(
+                Array(body.utf8), url: "https://swap.example", timeframe: .oneMinute, from: 0, to: 60_000
+            ).map(\.volumeSats),
+            [BigInt(10).power(77)]
+        )
+    }
+
+    /// Nesting deeper than 64 containers is refused rather than recursed into.
+    func testCandlesRejectsNestingDeeperThan64() {
+        let deep = "[" + String(repeating: "[", count: 64) + String(repeating: "]", count: 64) + "]"
+        XCTAssertThrowsError(try OpenExchangeCandle.readRows(
+            Array(deep.utf8), url: "https://swap.example", timeframe: .oneMinute, from: 0, to: 60_000
+        ))
+    }
+
     func testCandlesRejectsTrailingContentAfterJSONArray() {
         let body = "[]\n[]"
         XCTAssertThrowsError(try OpenExchangeCandle.readRows(

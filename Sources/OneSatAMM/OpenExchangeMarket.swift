@@ -416,7 +416,8 @@ public struct OpenExchangeCandle: Equatable, Sendable {
             guard shift >= -digits.count, digits.suffix(-shift).allSatisfy({ $0 == "0" }) else { return nil }
             digits = digits.dropLast(-shift)
         }
-        guard let significand = BigInt(digits) else { return nil }
+        // An amount is at most 78 digits (2^256); a larger exponent is malformed, not a number to expand.
+        guard digits.count + max(shift, 0) <= 78, let significand = BigInt(digits) else { return nil }
         let amount = shift > 0 ? significand * BigInt(10).power(shift) : significand
         return negative ? -amount : amount
     }
@@ -480,7 +481,7 @@ private struct CandleJSONParser {
         guard let byte = next else { throw invalid }
         switch byte {
         case 0x7B: // {
-            guard depth < 512 else { throw failure("candle JSON exceeds 512 nested containers") }
+            guard depth < 64 else { throw failure("candle JSON exceeds 64 nested containers") }
             offset += 1
             var fields: [[UInt8]: CandleJSON] = [:]
             try members(endingWith: 0x7D) { parser in
@@ -494,7 +495,7 @@ private struct CandleJSONParser {
             }
             return .object(fields)
         case 0x5B: // [
-            guard depth < 512 else { throw failure("candle JSON exceeds 512 nested containers") }
+            guard depth < 64 else { throw failure("candle JSON exceeds 64 nested containers") }
             offset += 1
             var items: [CandleJSON] = []
             try members(endingWith: 0x5D) { parser in
