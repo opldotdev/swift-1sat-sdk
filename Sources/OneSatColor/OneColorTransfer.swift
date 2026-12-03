@@ -1,5 +1,6 @@
 import Foundation
 import BSVScript
+import BSVTransaction
 import BSVWallet
 import ToolboxActions
 import OneSatTemplates
@@ -62,58 +63,11 @@ extension OneColorActions {
     ) async -> Transfer1ColorResult {
         var result = Transfer1ColorResult()
         do {
-            for label in labels where label.utf8.starts(with: "\(ColorIdentifiers.basketNamespace) ".utf8) {
-                throw ColorError.custody("unknown p color label")
-            }
-            for label in labels where label.utf8.starts(with: "p nosend expiry ".utf8) {
-                throw ColorError.custody("a transfer is not a handoff; send hands tokens over")
-            }
-            let plan = ColorPlan(assets: [.asset(assetID)], operations: [.init(asset: .asset(assetID), operation: .transfer)])
-            let outputs = try ColorModule.planOutputs(requested, assetID: assetID)
-            let overlay = try ctx.requireOverlay()
-            // TS `fund`: the asset's support, then `fundAsset`.
-            try await ColorModule.assertSupportedAsset(overlay, assetID)
-            let selected = outputs.value > 0
-                ? try await ColorModule.selectInputs(ctx, overlay: overlay, assetID: assetID, target: outputs.value, order: inputOrder)
-                : []
-            let selectedValue = try ColorModule.sumAmounts(selected)
-            // Change returns what selection adds beyond the need.
-            let change = selectedValue > 0 ? selectedValue - outputs.value : 0
-            try ColorOperations.assertOperations(plan, assetID: assetID, required: try ColorOperations.required(
-                inputs: ColorHolding(value: selectedValue),
-                outputs: ColorHolding(value: outputs.value + change, authority: outputs.authority)
-            ))
-
-            var all = requested
-            if change > 0 {
-                all.append(try await ColorModule.newManagedOutput(ctx, assetID: assetID, amount: change, custody: changeCustody).output)
-            }
-            let request = try WalletCreateActionRequest(
-                description: description,
-                inputBEEF: try await ColorModule.inputBEEF(ctx, inputs: selected),
-                inputs: try ColorExecutor.tokenInputs(selected),
-                outputs: all,
-                labels: try plan.labels() + labels,
-                options: acceptDelayedBroadcast == nil
-                    ? try ColorExecutor.options()
-                    : try WalletCreateActionOptions(signAndProcess: false, acceptDelayedBroadcast: acceptDelayedBroadcast, randomizeOutputs: false)
+            try await transfer(
+                ctx, assetID: assetID, outputs: requested, description: description, labels: labels,
+                changeCustody: changeCustody, acceptDelayedBroadcast: acceptDelayedBroadcast,
+                inputOrder: inputOrder, funding: funding, approve: nil, result: &result
             )
-
-            // signBound: every token input must still be admitted and unspent.
-            let admitted = try await ColorModule.spendable(overlay, assetID: assetID, outputs: selected.map(ColorModule.source))
-            guard selected.allSatisfy({ admitted.contains($0.outpoint) }) else {
-                throw ColorError.custody("a \(assetID) input is no longer spendable")
-            }
-            let signed = try await ColorExecutor.execute(ctx, request: request, tokenInputs: selected, funding: funding)
-            // Broadcast: the txid is reported even if a later step throws.
-            let txid = signed.transactionID.displayHex
-            result.txid = txid
-            if change > 0 { result.changeOutpoint = "\(txid).\(requested.count)" }
-            let atomic = try signed.atomicBEEF()
-            result.tx = atomic
-
-            try await ColorModule.submit(overlay, topics: [ColorIdentifiers.topic(assetID)], beef: atomic)
-            result.submitted = true
             return result
         } catch {
             OneSatLog.error(error, "1Color transfer failed", category: "OneSatColor")
@@ -121,6 +75,75 @@ extension OneColorActions {
             result.shortfall = WalletShortfall.of(error)
             return result
         }
+    }
+
+    /// The transfer's steps, throwing the step's own error. `result` holds the txid and BEEF once
+    /// broadcast, so a later failure still reports them. `approve` sees the signed transaction and
+    /// the units of change before it is processed (the module's `color_send` consent).
+    static func transfer(
+        _ ctx: OneColorContext, assetID: ColorAssetID, outputs requested: [WalletCreateActionOutput],
+        description: String, labels: [String], changeCustody: ColorCustody?, acceptDelayedBroadcast: Bool?,
+        inputOrder: ColorInputOrder, funding: ColorFunding?,
+        approve: ((Transaction, _ change: UInt64) async throws -> Void)?,
+        result: inout Transfer1ColorResult
+    ) async throws {
+        for label in labels where label.utf8.starts(with: "\(ColorIdentifiers.basketNamespace) ".utf8) {
+            throw ColorError.custody("unknown p color label")
+        }
+        for label in labels where label.utf8.starts(with: "p nosend expiry ".utf8) {
+            throw ColorError.custody("a transfer is not a handoff; send hands tokens over")
+        }
+        let plan = ColorPlan(assets: [.asset(assetID)], operations: [.init(asset: .asset(assetID), operation: .transfer)])
+        let outputs = try ColorModule.planOutputs(requested, assetID: assetID)
+        let overlay = try ctx.requireOverlay()
+        // TS `fund`: the asset's support, then `fundAsset`.
+        try await ColorModule.assertSupportedAsset(overlay, assetID)
+        let selected = outputs.value > 0
+            ? try await ColorModule.selectInputs(ctx, overlay: overlay, assetID: assetID, target: outputs.value, order: inputOrder)
+            : []
+        let selectedValue = try ColorModule.sumAmounts(selected)
+        // Change returns what selection adds beyond the need.
+        let change = selectedValue > 0 ? selectedValue - outputs.value : 0
+        try ColorOperations.assertOperations(plan, assetID: assetID, required: try ColorOperations.required(
+            inputs: ColorHolding(value: selectedValue),
+            outputs: ColorHolding(value: outputs.value + change, authority: outputs.authority)
+        ))
+
+        var all = requested
+        if change > 0 {
+            all.append(try await ColorModule.newManagedOutput(ctx, assetID: assetID, amount: change, custody: changeCustody).output)
+        }
+        let request = try WalletCreateActionRequest(
+            description: description,
+            inputBEEF: try await ColorModule.inputBEEF(ctx, inputs: selected),
+            inputs: try ColorExecutor.tokenInputs(selected),
+            outputs: all,
+            labels: try plan.labels() + labels,
+            options: acceptDelayedBroadcast == nil
+                ? try ColorExecutor.options()
+                : try WalletCreateActionOptions(signAndProcess: false, acceptDelayedBroadcast: acceptDelayedBroadcast, randomizeOutputs: false)
+        )
+
+        // signBound: every token input must still be admitted and unspent.
+        let admitted = try await ColorModule.spendable(overlay, assetID: assetID, outputs: selected.map(ColorModule.source))
+        guard selected.allSatisfy({ admitted.contains($0.outpoint) }) else {
+            throw ColorError.custody("a \(assetID) input is no longer spendable")
+        }
+        let approveSigned: ((Transaction) async throws -> Void)? = approve.map { approve in
+            { transaction in try await approve(transaction, change) }
+        }
+        let signed = try await ColorExecutor.execute(
+            ctx, request: request, tokenInputs: selected, funding: funding, approve: approveSigned
+        )
+        // Broadcast: the txid is reported even if a later step throws.
+        let txid = signed.transactionID.displayHex
+        result.txid = txid
+        if change > 0 { result.changeOutpoint = "\(txid).\(requested.count)" }
+        let atomic = try signed.atomicBEEF()
+        result.tx = atomic
+
+        try await ColorModule.submit(overlay, topics: [ColorIdentifiers.topic(assetID)], beef: atomic)
+        result.submitted = true
     }
 }
 
