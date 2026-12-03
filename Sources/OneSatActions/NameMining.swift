@@ -156,7 +156,7 @@ public enum NameMiningError: Error, Equatable, Sendable, LocalizedError {
         case .paymentBroadcastFailed:
             "1sat.name couldn't send your payment to the network. Try again to resend the same payment."
         case .paymentRefused:
-            "1sat.name didn't accept the payment."
+            "1sat.name didn't accept your payment."
         case .priceChanged(let confirmed, let asked):
             "The price changed from \(confirmed) to \(asked) sats. Review it before paying."
         case .resumeWouldPayAgain:
@@ -189,8 +189,7 @@ public enum NameMiningError: Error, Equatable, Sendable, LocalizedError {
             "1sat.name sent this refund in a form this wallet can't add yet. The refund is on chain "
                 + "under your key."
         case .refusedAfterPayment(_, let reason):
-            "Your payment was sent, but 1sat.name refused the claim. "
-                + (reason.errorDescription ?? "") + " The payment record is kept."
+            (reason.errorDescription.map { $0 + " " } ?? "") + "Your payment is saved."
         case .secondPaymentRefused:
             "1sat.name asked for a second payment for this claim. Nothing more was paid."
         case .mintNotForThisWallet:
