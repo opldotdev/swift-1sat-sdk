@@ -274,24 +274,30 @@ public struct OpenExchangeCandle: Equatable, Sendable {
     static func readRows(
         _ body: [UInt8], url: String, timeframe: OpenExchangeCandleTimeframe, from: Int64, to: Int64
     ) throws -> [OpenExchangeCandle] {
-        guard let json = String(bytes: body, encoding: .utf8) else {
-            throw OpenExchangeError.failed("GET \(url): candle response is not UTF-8")
+        guard !body.contains(0), let json = String(bytes: body, encoding: .utf8),
+              json.unicodeScalars.first?.value != 0xFEFF else {
+            throw OpenExchangeError.failed("GET \(url): expected UTF-8 JSON without NUL bytes")
         }
         let decoder = JSONDecoder()
         let source = json as NSString
         // Preserve amount digits for BigInt. Replace numeric t and n with indices into
         // their original literals so JSONDecoder cannot round a fractional value to an integer.
+        // Match trailing commas outside strings because JSONDecoder accepts them.
         let tokens = try NSRegularExpression(
-            pattern: #"("(?:[^"\\]++|\\.)*+")(?:[ \t\r\n]*:[ \t\r\n]*(-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)(?=[ \t\r\n]*[,}]))?"#
+            pattern: #"("(?:[^"\\]++|\\.)*+")(?:[ \t\r\n]*:[ \t\r\n]*(-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)(?=[ \t\r\n]*[,}]))?|,[ \t\r\n]*(?=[}\]])"#
         )
         let amountKeys: Set<String> = ["sats", "tokens", "volumeSats", "volumeTokens"]
         var integerLiterals: [String] = []
         var result = ""
         var start = 0
         for match in tokens.matches(in: json, range: NSRange(location: 0, length: source.length)) {
+            let quoted = match.range(at: 1)
+            guard quoted.location != NSNotFound else {
+                throw OpenExchangeError.failed("GET \(url): trailing comma in candle JSON")
+            }
             let number = match.range(at: 2)
             guard number.location != NSNotFound else { continue }
-            let key = try decoder.decode(String.self, from: Data(source.substring(with: match.range(at: 1)).utf8))
+            let key = try decoder.decode(String.self, from: Data(source.substring(with: quoted).utf8))
             guard amountKeys.contains(key) || key == "t" || key == "n" else { continue }
             result += source.substring(with: NSRange(location: start, length: number.location - start))
             let literal = source.substring(with: number)
@@ -305,7 +311,10 @@ public struct OpenExchangeCandle: Equatable, Sendable {
         }
         result += source.substring(from: start)
 
-        let value = try decoder.decode(JSONValue.self, from: Data(result.utf8))
+        let data = Data(result.utf8)
+        // JSONDecoder can skip malformed values behind duplicate keys. Validate every value first.
+        _ = try JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed)
+        let value = try decoder.decode(JSONValue.self, from: data)
         guard case .array(let rows) = value else {
             throw OpenExchangeError.failed("GET \(url): expected a top-level JSON array of candles")
         }
@@ -338,7 +347,14 @@ public struct OpenExchangeCandle: Equatable, Sendable {
         let low = try price("l")
         let close = try price("c")
         guard let open, let high, let low, let close, let start = r["t"] else { return nil }
-        guard let startIndex = start.int else {
+        func isWithinRange(_ price: AMMPricePair) -> Bool {
+            low.sats * price.tokens <= price.sats * low.tokens &&
+                price.sats * high.tokens <= high.sats * price.tokens
+        }
+        guard isWithinRange(open), isWithinRange(close) else {
+            throw OpenExchangeError.failed("Candle: open and close must be between low and high")
+        }
+        guard let startIndex = start.int, integerLiterals.indices.contains(startIndex) else {
             throw OpenExchangeError.failed("Candle t: expected an exact nonnegative integer")
         }
         let t = try exactInteger(integerLiterals[startIndex], field: "t")
@@ -358,7 +374,7 @@ public struct OpenExchangeCandle: Equatable, Sendable {
         }
         let trades: Double
         if let count = r["n"] {
-            guard let index = count.int else {
+            guard let index = count.int, integerLiterals.indices.contains(index) else {
                 throw OpenExchangeError.failed("Candle n: expected an exact nonnegative integer")
             }
             trades = try exactInteger(integerLiterals[index], field: "n")
@@ -417,7 +433,7 @@ extension OpenExchange {
     /// H2 (`candles`, client.ts:984; `readCandles`): one candle per non-empty bucket of
     /// `timeframe` over `from ≤ at < to` (ms), oldest first. Omit `series` for the host's fill
     /// default. The host refuses windows larger than `OpenExchangeCandleTimeframe.maxBuckets`.
-    /// Incomplete rows are skipped; malformed integer values fail the read.
+    /// Incomplete rows are skipped. Malformed values or inconsistent price ranges fail the read.
     public func candles(
         _ tokenId: String, timeframe: OpenExchangeCandleTimeframe, from: Int64, to: Int64,
         series: OpenExchangeCandleSeries? = nil
