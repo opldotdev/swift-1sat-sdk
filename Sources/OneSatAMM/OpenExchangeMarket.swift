@@ -282,23 +282,41 @@ public struct OpenExchangeCandle: Equatable, Sendable {
         let source = json as NSString
         // Preserve amount digits for BigInt. Replace numeric t and n with indices into
         // their original literals so JSONDecoder cannot round a fractional value to an integer.
+        // Scan object boundaries and member names before Foundation can collapse duplicates.
         // Match trailing commas outside strings because JSONDecoder accepts them.
         let tokens = try NSRegularExpression(
-            pattern: #"("(?:[^"\\]++|\\.)*+")(?:[ \t\r\n]*:[ \t\r\n]*(-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)(?=[ \t\r\n]*[,}]))?|,[ \t\r\n]*(?=[}\]])"#
+            pattern: #"("(?:[^"\\]++|\\.)*+")(?:[ \t\r\n]*(:)(?:[ \t\r\n]*(-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)(?=[ \t\r\n]*[,}]))?)?|[{}]|,[ \t\r\n]*(?=[}\]])"#
         )
         let amountKeys: Set<String> = ["sats", "tokens", "volumeSats", "volumeTokens"]
+        var objectKeys: [Set<String>] = []
         var integerLiterals: [String] = []
         var result = ""
         var start = 0
         for match in tokens.matches(in: json, range: NSRange(location: 0, length: source.length)) {
             let quoted = match.range(at: 1)
             guard quoted.location != NSNotFound else {
-                throw OpenExchangeError.failed("GET \(url): trailing comma in candle JSON")
+                switch source.substring(with: match.range) {
+                case "{":
+                    objectKeys.append([])
+                case "}":
+                    guard objectKeys.popLast() != nil else {
+                        throw OpenExchangeError.failed("GET \(url): unmatched object end in candle JSON")
+                    }
+                default:
+                    throw OpenExchangeError.failed("GET \(url): trailing comma in candle JSON")
+                }
+                continue
             }
-            let number = match.range(at: 2)
-            guard number.location != NSNotFound else { continue }
+            guard match.range(at: 2).location != NSNotFound else { continue }
+            guard let object = objectKeys.indices.last else {
+                throw OpenExchangeError.failed("GET \(url): member outside an object in candle JSON")
+            }
             let key = try decoder.decode(String.self, from: Data(source.substring(with: quoted).utf8))
-            guard amountKeys.contains(key) || key == "t" || key == "n" else { continue }
+            guard objectKeys[object].insert(key).inserted else {
+                throw OpenExchangeError.failed("GET \(url): duplicate JSON member \(key)")
+            }
+            let number = match.range(at: 3)
+            guard number.location != NSNotFound, amountKeys.contains(key) || key == "t" || key == "n" else { continue }
             result += source.substring(with: NSRange(location: start, length: number.location - start))
             let literal = source.substring(with: number)
             if amountKeys.contains(key) {
@@ -312,16 +330,24 @@ public struct OpenExchangeCandle: Equatable, Sendable {
         result += source.substring(from: start)
 
         let data = Data(result.utf8)
-        // JSONDecoder can skip malformed values behind duplicate keys. Validate every value first.
+        // Validate the complete JSON syntax before decoding the rows.
         _ = try JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed)
         let value = try decoder.decode(JSONValue.self, from: data)
         guard case .array(let rows) = value else {
             throw OpenExchangeError.failed("GET \(url): expected a top-level JSON array of candles")
         }
         let firstBucket = from - from % Int64(timeframe.milliseconds)
-        return try rows.compactMap {
-            try read($0, integerLiterals: integerLiterals, timeframe: timeframe, firstBucket: Double(firstBucket), to: Double(to))
+        var candles: [OpenExchangeCandle] = []
+        for row in rows {
+            guard let candle = try read(
+                row, integerLiterals: integerLiterals, timeframe: timeframe, firstBucket: Double(firstBucket), to: Double(to)
+            ) else { continue }
+            if let previous = candles.last, candle.t <= previous.t {
+                throw OpenExchangeError.failed("Candle t: expected strictly increasing bucket timestamps")
+            }
+            candles.append(candle)
         }
+        return candles
     }
 
     /// Skip rows with a missing price or start.
@@ -331,8 +357,12 @@ public struct OpenExchangeCandle: Equatable, Sendable {
     ) throws -> OpenExchangeCandle? {
         guard case .object = r else { return nil }
         func price(_ key: String) throws -> AMMPricePair? {
-            let sats = try amount(r[key]?["sats"], field: "\(key).sats")
-            let tokens = try amount(r[key]?["tokens"], field: "\(key).tokens")
+            guard let value = r[key], value != .null else { return nil }
+            guard case .object(let fields) = value else {
+                throw OpenExchangeError.failed("Candle \(key): expected a price object")
+            }
+            let sats = try amount(fields["sats"], field: "\(key).sats")
+            let tokens = try amount(fields["tokens"], field: "\(key).tokens")
             if let sats, sats < 0 {
                 throw OpenExchangeError.failed("Candle \(key).sats: expected a nonnegative amount")
             }

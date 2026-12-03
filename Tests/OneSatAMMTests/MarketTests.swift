@@ -612,7 +612,13 @@ final class OpenExchangeMarketReadTests: XCTestCase {
         let price = #"{"sats":0,"tokens":1}"#
         let prices = #""o":\#(price),"h":\#(price),"l":\#(price),"c":\#(price)"#
         let valid = "{\(prices),\"t\":0.0,\"volumeSats\":0,\"volumeTokens\":1,\"n\":1e1}"
-        for incomplete in ["{\"t\":0,\"volumeSats\":null}", "{\(prices),\"volumeSats\":null}"] {
+        let otherFields = #""t":0,"h":\#(price),"l":\#(price),"c":\#(price),"volumeSats":0,"volumeTokens":1,"n":3"#
+        for incomplete in [
+            "{\"t\":0,\"volumeSats\":null}",
+            "{\(prices),\"volumeSats\":null}",
+            "{\(otherFields)}",
+            "{\"o\":null,\(otherFields)}",
+        ] {
             await http.json(url, "[\(incomplete),\(valid)]")
             let candles = try await exchange.candles(T, timeframe: .oneMinute, from: 0, to: 60_000)
             let zeroPrice = AMMPricePair(sats: 0, tokens: 1)
@@ -622,6 +628,41 @@ final class OpenExchangeMarketReadTests: XCTestCase {
                     volumeSats: 0, volumeTokens: 1, trades: 10
                 ),
             ])
+        }
+    }
+
+    func testCandlesRejectsNonObjectPrice() async throws {
+        let http = StubHTTP()
+        let url = "https://swap.example/@\(T)/amm/candles?tf=1m&from=0&to=60000"
+        let price = #"{"sats":1,"tokens":1}"#
+        await http.json(url, """
+        [{"t":0,"o":false,"h":\(price),"l":\(price),"c":\(price),"volumeSats":1,"volumeTokens":1,"n":3}]
+        """)
+        let exchange = try OpenExchange(origin: "https://swap.example", http: http)
+        do {
+            _ = try await exchange.candles(T, timeframe: .oneMinute, from: 0, to: 60_000)
+            XCTFail("Expected the non-object open price to fail the read")
+        } catch {
+            XCTAssertEqual(error as? OpenExchangeError, .failed("Candle o: expected a price object"))
+        }
+    }
+
+    func testCandlesRejectsDuplicateAndReversedBuckets() async throws {
+        let http = StubHTTP()
+        let url = "https://swap.example/@\(T)/amm/candles?tf=1m&from=0&to=120000"
+        let exchange = try OpenExchange(origin: "https://swap.example", http: http)
+        let price = #"{"sats":1,"tokens":1}"#
+        for timestamps in [[0, 0], [60_000, 0]] {
+            let rows = timestamps.map { t in
+                #"{"t":\#(t),"o":\#(price),"h":\#(price),"l":\#(price),"c":\#(price),"volumeSats":1,"volumeTokens":1,"n":3}"#
+            }
+            await http.json(url, "[" + rows.joined(separator: ",") + "]")
+            do {
+                _ = try await exchange.candles(T, timeframe: .oneMinute, from: 0, to: 120_000)
+                XCTFail("Expected buckets \(timestamps) to fail the read")
+            } catch {
+                XCTAssertEqual(error as? OpenExchangeError, .failed("Candle t: expected strictly increasing bucket timestamps"))
+            }
         }
     }
 
@@ -781,6 +822,29 @@ final class OpenExchangeMarketReadTests: XCTestCase {
         XCTAssertThrowsError(try OpenExchangeCandle.readRows(
             Array(body.utf8), url: "https://swap.example", timeframe: .oneMinute, from: 0, to: 60_000
         ))
+    }
+
+    func testCandlesRejectsDuplicateJSONMemberNames() async throws {
+        let http = StubHTTP()
+        let url = "https://swap.example/@\(T)/amm/candles?tf=1m&from=0&to=60000"
+        let exchange = try OpenExchange(origin: "https://swap.example", http: http)
+        let price = #"{"sats":1,"tokens":1}"#
+        let cases = [
+            (#""n":-1"#, "n"),
+            (#""\u006e":-1"#, "n"),
+            (#""note":[{"field":null,"field":false}]"#, "field"),
+        ]
+        for (extra, key) in cases {
+            await http.json(url, """
+            [{"t":0,"o":\(price),"h":\(price),"l":\(price),"c":\(price),"volumeSats":1,"volumeTokens":1,"n":3,\(extra)}]
+            """)
+            do {
+                _ = try await exchange.candles(T, timeframe: .oneMinute, from: 0, to: 60_000)
+                XCTFail("Expected duplicate JSON member \(key) to fail the read")
+            } catch {
+                XCTAssertEqual(error as? OpenExchangeError, .failed("GET \(url): duplicate JSON member \(key)"))
+            }
+        }
     }
 
     func testCandlesFailsOnMalformedPriceAfterMissingPrice() async throws {
