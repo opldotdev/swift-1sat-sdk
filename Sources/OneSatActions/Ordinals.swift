@@ -669,8 +669,11 @@ public enum Ordinals {
         _ ctx: OneSatContext,
         _ request: CancelRequest
     ) throws -> (prepared: PreparedAction, signProtocolID: WalletProtocolID, signKeyID: String, signCounterparty: WalletCounterparty) {
-        guard let instructions = request.listing.customInstructions else {
+        guard let instructions = request.listing.customInstructions, !instructions.isEmpty else {
             throw OneSatActionError.missingCustomInstructions
+        }
+        guard !ListingToken.isTokenListing(request.listing) else {
+            throw OneSatActionError.cannotCancelTokenListingThroughOrdinalCancel
         }
         let parsed = try CustomInstructions.parse(instructions)
         if let script = request.listing.lockingScript,
@@ -727,32 +730,46 @@ public enum Ordinals {
     ) async -> ActionResult {
         do {
             let built = try buildCancel(ctx, request)
-            let result = try await TrackedAction.execute(
-                ctx,
-                description: built.prepared.description,
-                inputBEEF: try TrackedAction.parseInputBEEF(request.inputBEEF),
-                inputs: built.prepared.inputs,
-                outputs: built.prepared.outputs,
-                labels: built.prepared.labels,
-                options: TrackedAction.Options(randomizeOutputs: false)
-            ) { transaction in
-                let index = try inputIndex(request.listing.outpoint, in: transaction)
-                return [
-                    UInt32(index): try UnlockScripts.ordLockV2Cancel(
-                        identity: ctx.identity,
-                        transaction: transaction,
-                        inputIndex: index,
-                        protocolID: built.signProtocolID,
-                        keyID: built.signKeyID,
-                        counterparty: built.signCounterparty
-                    ),
-                ]
-            }
+            let result = try await executeCancel(
+                ctx, request, prepared: built.prepared, protocolID: built.signProtocolID,
+                keyID: built.signKeyID, counterparty: built.signCounterparty
+            )
             return await OverlaySubmit.market(ctx, result)
         } catch let error as OneSatActionError {
             return ActionResult.failure(error)
         } catch {
             return ActionResult.failure(describing: error)
+        }
+    }
+
+    static func executeCancel(
+        _ ctx: OneSatContext,
+        _ request: CancelRequest,
+        prepared: PreparedAction,
+        protocolID: WalletProtocolID,
+        keyID: String,
+        counterparty: WalletCounterparty
+    ) async throws -> ActionResult {
+        try await TrackedAction.execute(
+            ctx,
+            description: prepared.description,
+            inputBEEF: try TrackedAction.parseInputBEEF(request.inputBEEF),
+            inputs: prepared.inputs,
+            outputs: prepared.outputs,
+            labels: prepared.labels,
+            options: TrackedAction.Options(randomizeOutputs: false)
+        ) { transaction in
+            let index = try inputIndex(request.listing.outpoint, in: transaction)
+            return [
+                UInt32(index): try UnlockScripts.ordLockV2Cancel(
+                    identity: ctx.identity,
+                    transaction: transaction,
+                    inputIndex: index,
+                    protocolID: protocolID,
+                    keyID: keyID,
+                    counterparty: counterparty
+                ),
+            ]
         }
     }
 

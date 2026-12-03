@@ -4,6 +4,7 @@ import BSVKeys
 import BSVScript
 import BSVTransaction
 import BSVWallet
+import struct OneSatClient.Bsv21Client
 import ToolboxAuth
 import ToolboxStorage
 import ToolboxStorageClient
@@ -181,6 +182,7 @@ enum Bsv21CreateFixture {
 /// Overlay services stub: fixed token details, recorded submissions, optional failures.
 actor Bsv21CreateOverlay: Bsv21ActionServices {
     var details: Bsv21TokenDetails
+    private let client: Bsv21Client?
     var detailsError: Error?
     var discoveryError: Error?
     var transferError: Error?
@@ -189,10 +191,14 @@ actor Bsv21CreateOverlay: Bsv21ActionServices {
     /// The `fresh` flag of every `tokenDetails` call, in order.
     private(set) var detailsFresh: [Bool] = []
 
-    init(details: Bsv21TokenDetails = Bsv21TokenDetails(
-        isActive: true, feeAddress: ActionVectors.templateAddress, feePerOutput: 0, decimals: 0
-    )) {
+    init(
+        details: Bsv21TokenDetails = Bsv21TokenDetails(
+            isActive: true, feeAddress: ActionVectors.templateAddress, feePerOutput: 0, decimals: 0
+        ),
+        client: Bsv21Client? = nil
+    ) {
         self.details = details
+        self.client = client
     }
 
     func failDiscovery(_ error: Error?) { discoveryError = error }
@@ -200,10 +206,17 @@ actor Bsv21CreateOverlay: Bsv21ActionServices {
 
     var transferTokenIds: [String] { transfers.map(\.tokenId) }
 
-    func tokenDetails(tokenId _: String, fresh: Bool) async throws -> Bsv21TokenDetails {
+    func tokenDetails(tokenId: String, fresh: Bool) async throws -> Bsv21TokenDetails {
         detailsFresh.append(fresh)
         if let detailsError { throw detailsError }
+        if let client { return try await client.actionTokenDetails(tokenID: tokenId) }
         return details
+    }
+
+    func cancelTokenStatus(tokenId: String) async throws -> Tokens.OverlayStatus {
+        if let client { return try await client.cancelTokenStatus(tokenID: tokenId) }
+        let details = try await tokenDetails(tokenId: tokenId, fresh: true)
+        return .init(isActive: details.isActive, feeAddress: details.feeAddress, feePerOutput: details.feePerOutput)
     }
 
     func outputStatus(tokenId _: String, outpoints: [String]) async throws -> [Tokens.OutputStatus] {

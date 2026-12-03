@@ -43,6 +43,11 @@ public enum OneSatActionError: Error, Equatable, Sendable {
     case listingOutputNotFound
     case notAnOrdLockListing
     case listingNotFoundInOverlay
+    case cannotCancelTokenListingThroughOrdinalCancel
+    case notATokenListing
+    case tokenListingRequiresTransferIdentity
+    case invalidListedTokenID
+    case listedTokenTickerTooLong
     /// An OrdLock v2 purchase or cancel guard refused to sign; the message says why.
     case ordLockV2Refused(String)
     /// Front-funding preparation failed; carries the wallet error when there is one.
@@ -131,7 +136,9 @@ public enum OneSatActionError: Error, Equatable, Sendable {
         .invalidBlockHeight, .noMaturedLocks, .noTxidReturned, .missingCustomInstructions,
         .invalidCustomInstructions, .noSignableTransaction, .servicesRequiredForPurchase,
         .listingScriptInvalid, .listingTransactionNotFound, .listingOutputNotFound, .notAnOrdLockListing,
-        .listingNotFoundInOverlay, .ordLockV2FrontFundingFailed(nil), .missingSourceTxid,
+        .listingNotFoundInOverlay, .cannotCancelTokenListingThroughOrdinalCancel,
+        .notATokenListing, .tokenListingRequiresTransferIdentity, .invalidListedTokenID,
+        .listedTokenTickerTooLong, .ordLockV2FrontFundingFailed(nil), .missingSourceTxid,
 .quantityMustBePositive, .anchorNoTxid, .sigmaAnchorFailed,
         .exactlyOneOfContentOrRef, .contentTypeRequiredWithContent, .noBapIdentity,
         .signWithBapRequiresInscription, .sigmaPlaceholderMissing, .deployNoTxid,
@@ -234,6 +241,16 @@ public enum OneSatActionError: Error, Equatable, Sendable {
             return "not-an-ordlock-listing"
         case .listingNotFoundInOverlay:
             return "listing-not-found-in-overlay"
+        case .cannotCancelTokenListingThroughOrdinalCancel:
+            return "Cannot cancel BSV-20 token listing through ordinal cancel — use cancelTokenListing instead"
+        case .notATokenListing:
+            return "not-a-token-listing"
+        case .tokenListingRequiresTransferIdentity:
+            return "token-listing-requires-transfer-identity"
+        case .invalidListedTokenID:
+            return "Token ID must be in format: txid_vout"
+        case .listedTokenTickerTooLong:
+            return "Ticker cannot exceed 32 characters"
         case .ordLockV2Refused(let message):
             return message
         case .ordLockV2FrontFundingFailed(let reason):
