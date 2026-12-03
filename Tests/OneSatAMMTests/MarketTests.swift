@@ -563,23 +563,23 @@ final class OpenExchangeMarketReadTests: XCTestCase {
     func testCandles() async throws {
         // host/folds/candles.ts answer: oldest first, prices as {sats,tokens}, big values as strings or numbers.
         let http = StubHTTP()
-        let rows = """
-        [{"t":1793000040000,"o":{"sats":90,"tokens":50},"h":{"sats":"9007199254740993","tokens":50},"l":{"sats":90,"tokens":50},
-          "c":{"sats":110,"tokens":50},"volumeSats":"9007199254741193","volumeTokens":150,"n":3},
+        let rows = #"""
+        [{"t":1793000040000,"o":{"sats":90,"tokens":50},"h":{"sats":9007199254740993,"tokens":"9007199254740995"},"l":{"sats":90,"tokens":50},
+          "c":{"sats":110,"tokens":50},"volumeSats":"9007199254741193","volume\u0054okens":9007199254741195,"n":3},
          {"t":1793000100000,"o":{"sats":110,"tokens":50},"h":{"sats":110,"tokens":50},"l":{"sats":110,"tokens":50},
           "c":{"sats":110,"tokens":50},"volumeSats":110,"volumeTokens":50},
          {"t":1793000160000,"o":null,"h":{"sats":1,"tokens":1},"l":{"sats":1,"tokens":1},"c":{"sats":1,"tokens":1}},
          {"o":{"sats":1,"tokens":1},"h":{"sats":1,"tokens":1},"l":{"sats":1,"tokens":1},"c":{"sats":1,"tokens":1}}]
-        """
+        """#
         await http.json("https://swap.example/@\(T)/amm/candles?tf=1m&from=1793000000000&to=1793000200000", rows)
         let exchange = try OpenExchange(origin: "https://swap.example", http: http)
         let candles = try await exchange.candles(T, timeframe: .oneMinute, from: 1_793_000_000_000, to: 1_793_000_200_000)
         XCTAssertEqual(candles, [
             OpenExchangeCandle(
                 t: 1_793_000_040_000, open: AMMPricePair(sats: 90, tokens: 50),
-                high: AMMPricePair(sats: 9_007_199_254_740_993, tokens: 50),
+                high: AMMPricePair(sats: 9_007_199_254_740_993, tokens: 9_007_199_254_740_995),
                 low: AMMPricePair(sats: 90, tokens: 50), close: AMMPricePair(sats: 110, tokens: 50),
-                volumeSats: 9_007_199_254_741_193, volumeTokens: 150, trades: 3
+                volumeSats: 9_007_199_254_741_193, volumeTokens: 9_007_199_254_741_195, trades: 3
             ),
             // A row without `n` counts 0 trades (`int`), as TS reads it.
             OpenExchangeCandle(
@@ -591,16 +591,31 @@ final class OpenExchangeMarketReadTests: XCTestCase {
         XCTAssertEqual(OpenExchangeCandleTimeframe.allCases.map(\.milliseconds), [60_000, 300_000, 900_000, 3_600_000, 14_400_000, 86_400_000])
     }
 
-    func testCandlesSendsExplicitSeries() async throws {
+    func testCandlesUsesDefaultAndExplicitFillSeries() async throws {
         let http = StubHTTP()
         let url = "https://swap.example/@\(T)/amm/candles?tf=1m&from=0&to=60000"
-        await http.json("\(url)&series=market", "[]")
+        await http.json(url, "[]")
         await http.json("\(url)&series=fill", "[]")
         let exchange = try OpenExchange(origin: "https://swap.example", http: http)
-        _ = try await exchange.candles(T, timeframe: .oneMinute, from: 0, to: 60_000, series: .market)
-        _ = try await exchange.candles(T, timeframe: .oneMinute, from: 0, to: 60_000, series: .fill)
+        let defaultCandles = try await exchange.candles(T, timeframe: .oneMinute, from: 0, to: 60_000)
+        let fillCandles = try await exchange.candles(T, timeframe: .oneMinute, from: 0, to: 60_000, series: .fill)
+        XCTAssertEqual(defaultCandles, [])
+        XCTAssertEqual(fillCandles, [])
         let urls = await http.urls
-        XCTAssertEqual(urls, ["\(url)&series=market", "\(url)&series=fill"])
+        XCTAssertEqual(urls, [url, "\(url)&series=fill"])
+    }
+
+    func testCandlesRejectsObjectResponse() async throws {
+        let http = StubHTTP()
+        let url = "https://swap.example/@\(T)/amm/candles?tf=1m&from=0&to=60000"
+        await http.json(url, #"{"error":"unavailable"}"#)
+        let exchange = try OpenExchange(origin: "https://swap.example", http: http)
+        do {
+            _ = try await exchange.candles(T, timeframe: .oneMinute, from: 0, to: 60_000)
+            XCTFail("Expected an object response to fail the read")
+        } catch {
+            XCTAssertEqual(error as? OpenExchangeError, .failed("GET \(url): expected a top-level JSON array of candles"))
+        }
     }
 
     func testCandlesFailsOnMalformedPriceAfterMissingPrice() async throws {
@@ -613,7 +628,25 @@ final class OpenExchangeMarketReadTests: XCTestCase {
             _ = try await exchange.candles(T, timeframe: .oneMinute, from: 0, to: 60_000)
             XCTFail("Expected the malformed high price to fail the read")
         } catch {
-            XCTAssertEqual(error as? OpenExchangeError, .failed("SyntaxError: Cannot convert oops to a BigInt"))
+            XCTAssertEqual(error as? OpenExchangeError, .failed("Candle h.sats: expected a decimal integer"))
+        }
+    }
+
+    func testCandlesRejectsNonIntegerVolume() async throws {
+        let http = StubHTTP()
+        let url = "https://swap.example/@\(T)/amm/candles?tf=1m&from=0&to=60000"
+        let exchange = try OpenExchange(origin: "https://swap.example", http: http)
+        for volume in ["9007199254740993.5", "1e-400", #""1.5""#, "true", "null"] {
+            await http.json(url, """
+            [{"t":0,"o":{"sats":1,"tokens":1},"h":{"sats":1,"tokens":1},
+              "l":{"sats":1,"tokens":1},"c":{"sats":1,"tokens":1},"volumeSats":\(volume),"volumeTokens":1}]
+            """)
+            do {
+                _ = try await exchange.candles(T, timeframe: .oneMinute, from: 0, to: 60_000)
+                XCTFail("Expected volumeSats \(volume) to fail the read")
+            } catch {
+                XCTAssertEqual(error as? OpenExchangeError, .failed("Candle volumeSats: expected a decimal integer"))
+            }
         }
     }
 

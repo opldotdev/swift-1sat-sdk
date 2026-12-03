@@ -251,15 +251,13 @@ public enum OpenExchangeCandleTimeframe: String, CaseIterable, Sendable {
     public static let maxBuckets = 5000
 }
 
-/// The source of candle prices (`CandleSeries`, lib/overlay.ts).
+/// The source of candle prices supported by the host.
 public enum OpenExchangeCandleSeries: String, Sendable {
     /// Prices of the exchange's fills.
     case fill
-    /// The host's price after each pool event.
-    case market
 }
 
-/// `Candle` (lib/overlay.ts): one non-empty bucket of a token's fills or pool events with
+/// `Candle` (lib/overlay.ts): one non-empty bucket of a token's fills with
 /// `t ≤ at < t + tf`. Prices are sats per tokens, in base units.
 public struct OpenExchangeCandle: Equatable, Sendable {
     /// The bucket's start, ms since the epoch, a multiple of the timeframe.
@@ -273,21 +271,71 @@ public struct OpenExchangeCandle: Equatable, Sendable {
     /// The bucket's trades.
     public let trades: Double
 
-    /// `toCandle`: a candle, nil when it is not one (a missing price or start); throws where
-    /// `wireBig` does.
-    static func read(_ r: JSONValue) throws -> OpenExchangeCandle? {
+    static func readRows(_ body: [UInt8], url: String) throws -> [OpenExchangeCandle] {
+        guard let json = String(bytes: body, encoding: .utf8) else {
+            throw OpenExchangeError.failed("GET \(url): candle response is not UTF-8")
+        }
+        let decoder = JSONDecoder()
+        let source = json as NSString
+        // Match whole JSON strings, optionally followed by a colon and a number. Quoting
+        // just the amount literals preserves their digits for BigInt and leaves t and n numeric.
+        let tokens = try NSRegularExpression(
+            pattern: #"("(?:[^"\\]++|\\.)*+")(?:[ \t\r\n]*:[ \t\r\n]*(-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)(?=[ \t\r\n]*[,}]))?"#
+        )
+        let amountKeys: Set<String> = ["sats", "tokens", "volumeSats", "volumeTokens"]
+        var result = ""
+        var start = 0
+        for match in tokens.matches(in: json, range: NSRange(location: 0, length: source.length)) {
+            let number = match.range(at: 2)
+            guard number.location != NSNotFound else { continue }
+            let key = try decoder.decode(String.self, from: Data(source.substring(with: match.range(at: 1)).utf8))
+            guard amountKeys.contains(key) else { continue }
+            result += source.substring(with: NSRange(location: start, length: number.location - start))
+            result += "\"\(source.substring(with: number))\""
+            start = NSMaxRange(number)
+        }
+        result += source.substring(from: start)
+
+        let value = try decoder.decode(JSONValue.self, from: Data(result.utf8))
+        guard case .array(let rows) = value else {
+            throw OpenExchangeError.failed("GET \(url): expected a top-level JSON array of candles")
+        }
+        return try rows.compactMap(read)
+    }
+
+    /// Skip rows with a missing price or start.
+    private static func read(_ r: JSONValue) throws -> OpenExchangeCandle? {
         guard case .object = r else { return nil }
-        let open = try OpenExchangeTokenStats.price(r["o"])
-        let high = try OpenExchangeTokenStats.price(r["h"])
-        let low = try OpenExchangeTokenStats.price(r["l"])
-        let close = try OpenExchangeTokenStats.price(r["c"])
+        func price(_ key: String) throws -> AMMPricePair? {
+            let sats = try amount(r[key]?["sats"], field: "\(key).sats")
+            let tokens = try amount(r[key]?["tokens"], field: "\(key).tokens")
+            guard let sats, let tokens else { return nil }
+            return AMMPricePair(sats: sats, tokens: tokens)
+        }
+        let open = try price("o")
+        let high = try price("h")
+        let low = try price("l")
+        let close = try price("c")
+        let volumeSats = try amount(r["volumeSats"], field: "volumeSats")
+        let volumeTokens = try amount(r["volumeTokens"], field: "volumeTokens")
         guard let open, let high, let low, let close, case .number(let t)? = r["t"] else { return nil }
+        guard let volumeSats, let volumeTokens else {
+            throw OpenExchangeError.failed("Candle: expected volumeSats and volumeTokens")
+        }
         return OpenExchangeCandle(
             t: t, open: open, high: high, low: low, close: close,
-            volumeSats: try OpenExchangeTokenStats.wireBig(r["volumeSats"]),
-            volumeTokens: try OpenExchangeTokenStats.wireBig(r["volumeTokens"]),
+            volumeSats: volumeSats, volumeTokens: volumeTokens,
             trades: OpenExchangeTokenStats.finite(r["n"]) ?? 0
         )
+    }
+
+    private static func amount(_ value: JSONValue?, field: String) throws -> BigInt? {
+        guard let value else { return nil }
+        guard case .string(let digits) = value, digits.wholeMatch(of: #/[+-]?[0-9]+/#) != nil,
+              let amount = BigInt(digits) else {
+            throw OpenExchangeError.failed("Candle \(field): expected a decimal integer")
+        }
+        return amount
     }
 }
 
@@ -313,8 +361,12 @@ extension OpenExchange {
         do {
             let seriesQuery = series.map { "&series=\($0.rawValue)" } ?? ""
             let url = "\(OpenExchangeURLs.trimTrailingSlashes(try tokenBase(tokenId)))/candles?tf=\(timeframe.rawValue)&from=\(from)&to=\(to)\(seriesQuery)"
-            let rows = try await getJSON(url)?.array ?? []
-            return try rows.compactMap(OpenExchangeCandle.read)
+            let response = try await get(url, accept: "application/json")
+            guard (200..<300).contains(response.statusCode) else {
+                Self.logHTTP("candles", url: url, status: response.statusCode, body: response.body)
+                throw OpenExchangeError.failed("GET \(url): \(response.statusCode) \(Self.preview(response.body))")
+            }
+            return try OpenExchangeCandle.readRows(response.body, url: url)
         } catch {
             throw OpenExchangeError.of(error)
         }
