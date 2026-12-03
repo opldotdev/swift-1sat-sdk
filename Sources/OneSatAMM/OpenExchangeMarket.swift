@@ -274,73 +274,18 @@ public struct OpenExchangeCandle: Equatable, Sendable {
     static func readRows(
         _ body: [UInt8], url: String, timeframe: OpenExchangeCandleTimeframe, from: Int64, to: Int64
     ) throws -> [OpenExchangeCandle] {
-        guard !body.contains(0), let json = String(bytes: body, encoding: .utf8),
-              json.unicodeScalars.first?.value != 0xFEFF else {
-            throw OpenExchangeError.failed("GET \(url): expected UTF-8 JSON without NUL bytes")
-        }
-        let decoder = JSONDecoder()
-        let source = json as NSString
-        // Preserve amount digits for BigInt. Replace numeric t and n with indices into
-        // their original literals so JSONDecoder cannot round a fractional value to an integer.
-        // Scan object boundaries and member names before Foundation can collapse duplicates.
-        // Match trailing commas outside strings because JSONDecoder accepts them.
-        let tokens = try NSRegularExpression(
-            pattern: #"("(?:[^"\\]++|\\.)*+")(?:[ \t\r\n]*(:)(?:[ \t\r\n]*(-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)(?=[ \t\r\n]*[,}]))?)?|[{}]|,[ \t\r\n]*(?=[}\]])"#
-        )
-        let amountKeys: Set<String> = ["sats", "tokens", "volumeSats", "volumeTokens"]
-        var objectKeys: [Set<String>] = []
-        var integerLiterals: [String] = []
-        var result = ""
-        var start = 0
-        for match in tokens.matches(in: json, range: NSRange(location: 0, length: source.length)) {
-            let quoted = match.range(at: 1)
-            guard quoted.location != NSNotFound else {
-                switch source.substring(with: match.range) {
-                case "{":
-                    objectKeys.append([])
-                case "}":
-                    guard objectKeys.popLast() != nil else {
-                        throw OpenExchangeError.failed("GET \(url): unmatched object end in candle JSON")
-                    }
-                default:
-                    throw OpenExchangeError.failed("GET \(url): trailing comma in candle JSON")
-                }
-                continue
-            }
-            guard match.range(at: 2).location != NSNotFound else { continue }
-            guard let object = objectKeys.indices.last else {
-                throw OpenExchangeError.failed("GET \(url): member outside an object in candle JSON")
-            }
-            let key = try decoder.decode(String.self, from: Data(source.substring(with: quoted).utf8))
-            guard objectKeys[object].insert(key).inserted else {
-                throw OpenExchangeError.failed("GET \(url): duplicate JSON member \(key)")
-            }
-            let number = match.range(at: 3)
-            guard number.location != NSNotFound, amountKeys.contains(key) || key == "t" || key == "n" else { continue }
-            result += source.substring(with: NSRange(location: start, length: number.location - start))
-            let literal = source.substring(with: number)
-            if amountKeys.contains(key) {
-                result += "\"\(literal)\""
-            } else {
-                result += String(integerLiterals.count)
-                integerLiterals.append(literal)
-            }
-            start = NSMaxRange(number)
-        }
-        result += source.substring(from: start)
-
-        let data = Data(result.utf8)
-        // Validate the complete JSON syntax before decoding the rows.
-        _ = try JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed)
-        let value = try decoder.decode(JSONValue.self, from: data)
-        guard case .array(let rows) = value else {
+        var parser = CandleJSONParser(bytes: body, url: url)
+        guard case .array(let rows) = try parser.parse() else {
             throw OpenExchangeError.failed("GET \(url): expected a top-level JSON array of candles")
+        }
+        guard from != to || rows.isEmpty else {
+            throw OpenExchangeError.failed("GET \(url): expected an empty candle response for an empty window")
         }
         let firstBucket = from - from % Int64(timeframe.milliseconds)
         var candles: [OpenExchangeCandle] = []
         for row in rows {
             guard let candle = try read(
-                row, integerLiterals: integerLiterals, timeframe: timeframe, firstBucket: Double(firstBucket), to: Double(to)
+                row, timeframe: timeframe, firstBucket: Double(firstBucket), to: Double(to)
             ) else { continue }
             if let previous = candles.last, candle.t <= previous.t {
                 throw OpenExchangeError.failed("Candle t: expected strictly increasing bucket timestamps")
@@ -352,17 +297,18 @@ public struct OpenExchangeCandle: Equatable, Sendable {
 
     /// Skip rows with a missing price or start.
     private static func read(
-        _ r: JSONValue, integerLiterals: [String], timeframe: OpenExchangeCandleTimeframe,
+        _ r: CandleJSON, timeframe: OpenExchangeCandleTimeframe,
         firstBucket: Double, to: Double
     ) throws -> OpenExchangeCandle? {
         guard case .object = r else { return nil }
         func price(_ key: String) throws -> AMMPricePair? {
-            guard let value = r[key], value != .null else { return nil }
-            guard case .object(let fields) = value else {
+            guard let value = r[key] else { return nil }
+            if case .null = value { return nil }
+            guard case .object = value else {
                 throw OpenExchangeError.failed("Candle \(key): expected a price object")
             }
-            let sats = try amount(fields["sats"], field: "\(key).sats")
-            let tokens = try amount(fields["tokens"], field: "\(key).tokens")
+            let sats = try amount(value["sats"], field: "\(key).sats")
+            let tokens = try amount(value["tokens"], field: "\(key).tokens")
             if let sats, sats < 0 {
                 throw OpenExchangeError.failed("Candle \(key).sats: expected a nonnegative amount")
             }
@@ -384,10 +330,10 @@ public struct OpenExchangeCandle: Equatable, Sendable {
         guard isWithinRange(open), isWithinRange(close) else {
             throw OpenExchangeError.failed("Candle: open and close must be between low and high")
         }
-        guard let startIndex = start.int, integerLiterals.indices.contains(startIndex) else {
+        guard case .number(let literal) = start else {
             throw OpenExchangeError.failed("Candle t: expected an exact nonnegative integer")
         }
-        let t = try exactInteger(integerLiterals[startIndex], field: "t")
+        let t = try exactInteger(literal, field: "t")
         guard t.truncatingRemainder(dividingBy: timeframe.milliseconds) == 0 else {
             throw OpenExchangeError.failed("Candle t: expected alignment to \(timeframe.rawValue)")
         }
@@ -404,10 +350,10 @@ public struct OpenExchangeCandle: Equatable, Sendable {
         }
         let trades: Double
         if let count = r["n"] {
-            guard let index = count.int, integerLiterals.indices.contains(index) else {
+            guard case .number(let literal) = count else {
                 throw OpenExchangeError.failed("Candle n: expected an exact nonnegative integer")
             }
-            trades = try exactInteger(integerLiterals[index], field: "n")
+            trades = try exactInteger(literal, field: "n")
         } else {
             trades = 0
         }
@@ -439,13 +385,237 @@ public struct OpenExchangeCandle: Equatable, Sendable {
         return number
     }
 
-    private static func amount(_ value: JSONValue?, field: String) throws -> BigInt? {
-        guard let value else { return nil }
-        guard case .string(let digits) = value, digits.wholeMatch(of: #/[+-]?[0-9]+/#) != nil,
-              let amount = BigInt(digits) else {
-            throw OpenExchangeError.failed("Candle \(field): expected a decimal integer")
+    private static func amount(_ value: CandleJSON?, field: String) throws -> BigInt? {
+        switch value {
+        case nil:
+            return nil
+        case .string(let digits)?:
+            if digits.wholeMatch(of: #/[+-]?[0-9]+/#) != nil, let amount = BigInt(digits) {
+                return amount
+            }
+        case .number(let literal)?:
+            if let amount = integralAmount(literal) { return amount }
+        default:
+            break
         }
-        return amount
+        throw OpenExchangeError.failed("Candle \(field): expected a decimal integer")
+    }
+
+    private static func integralAmount(_ literal: String) -> BigInt? {
+        let parts = literal.split { $0 == "e" || $0 == "E" }
+        let mantissa = parts[0].split(separator: ".")
+        let fraction = mantissa.count == 2 ? mantissa[1] : ""
+        let negative = literal.hasPrefix("-")
+        var digits = (mantissa[0].dropFirst(negative ? 1 : 0) + fraction).drop(while: { $0 == "0" })
+        if digits.isEmpty { return 0 }
+
+        guard let exponent = parts.count == 2 ? Int(parts[1]) : 0 else { return nil }
+        let (shift, overflow) = exponent.subtractingReportingOverflow(fraction.count)
+        guard !overflow else { return nil }
+        if shift < 0 {
+            guard shift >= -digits.count, digits.suffix(-shift).allSatisfy({ $0 == "0" }) else { return nil }
+            digits = digits.dropLast(-shift)
+        }
+        guard let significand = BigInt(digits) else { return nil }
+        let amount = shift > 0 ? significand * BigInt(10).power(shift) : significand
+        return negative ? -amount : amount
+    }
+}
+
+private enum CandleJSON {
+    case object([[UInt8]: CandleJSON])
+    case array([CandleJSON])
+    case string(String)
+    case number(String)
+    case boolean(Bool)
+    case null
+
+    subscript(_ key: String) -> CandleJSON? {
+        guard case .object(let fields) = self else { return nil }
+        return fields[Array(key.utf8)]
+    }
+}
+
+private struct CandleJSONParser {
+    let bytes: [UInt8]
+    let url: String
+    private var offset = 0
+
+    init(bytes: [UInt8], url: String) {
+        self.bytes = bytes
+        self.url = url
+    }
+
+    mutating func parse() throws -> CandleJSON {
+        guard !bytes.starts(with: [0xEF, 0xBB, 0xBF]), !bytes.contains(0),
+              String(bytes: bytes, encoding: .utf8) != nil else {
+            throw failure("expected UTF-8 JSON without NUL bytes")
+        }
+        let result = try value(depth: 0)
+        skipWhitespace()
+        guard offset == bytes.count else { throw invalid }
+        return result
+    }
+
+    private var next: UInt8? { offset < bytes.count ? bytes[offset] : nil }
+
+    private var invalid: OpenExchangeError { failure("invalid candle JSON at byte \(offset)") }
+
+    private func failure(_ message: String) -> OpenExchangeError {
+        .failed("GET \(url): \(message)")
+    }
+
+    private mutating func take(_ byte: UInt8) -> Bool {
+        guard next == byte else { return false }
+        offset += 1
+        return true
+    }
+
+    private mutating func skipWhitespace() {
+        while next == 0x20 || next == 0x09 || next == 0x0A || next == 0x0D { offset += 1 }
+    }
+
+    private mutating func value(depth: Int) throws -> CandleJSON {
+        skipWhitespace()
+        guard let byte = next else { throw invalid }
+        switch byte {
+        case 0x7B: // {
+            guard depth < 512 else { throw failure("candle JSON exceeds 512 nested containers") }
+            offset += 1
+            var fields: [[UInt8]: CandleJSON] = [:]
+            try members(endingWith: 0x7D) { parser in
+                let key = try parser.string()
+                guard fields[key] == nil else {
+                    throw parser.failure("duplicate JSON member \(String(decoding: key, as: UTF8.self))")
+                }
+                parser.skipWhitespace()
+                guard parser.take(0x3A) else { throw parser.invalid }
+                fields[key] = try parser.value(depth: depth + 1)
+            }
+            return .object(fields)
+        case 0x5B: // [
+            guard depth < 512 else { throw failure("candle JSON exceeds 512 nested containers") }
+            offset += 1
+            var items: [CandleJSON] = []
+            try members(endingWith: 0x5D) { parser in
+                items.append(try parser.value(depth: depth + 1))
+            }
+            return .array(items)
+        case 0x22:
+            return .string(String(decoding: try string(), as: UTF8.self))
+        case 0x2D, 0x30...0x39:
+            return .number(try number())
+        case 0x74:
+            try keyword("true")
+            return .boolean(true)
+        case 0x66:
+            try keyword("false")
+            return .boolean(false)
+        case 0x6E:
+            try keyword("null")
+            return .null
+        default:
+            throw invalid
+        }
+    }
+
+    private mutating func members(
+        endingWith end: UInt8, read: (inout CandleJSONParser) throws -> Void
+    ) throws {
+        skipWhitespace()
+        if take(end) { return }
+        while true {
+            try read(&self)
+            skipWhitespace()
+            if take(end) { return }
+            guard take(0x2C) else { throw invalid }
+            skipWhitespace()
+            guard next != end else { throw failure("trailing comma in candle JSON") }
+        }
+    }
+
+    private mutating func keyword(_ word: String) throws {
+        for byte in word.utf8 {
+            guard take(byte) else { throw invalid }
+        }
+    }
+
+    private mutating func number() throws -> String {
+        let start = offset
+        _ = take(0x2D)
+        if !take(0x30) { try digits() }
+        if take(0x2E) { try digits() }
+        if take(0x65) || take(0x45) {
+            if !take(0x2B) { _ = take(0x2D) }
+            try digits()
+        }
+        return String(decoding: bytes[start..<offset], as: UTF8.self)
+    }
+
+    private mutating func digits() throws {
+        let start = offset
+        while let byte = next, (0x30...0x39).contains(byte) { offset += 1 }
+        guard offset > start else { throw invalid }
+    }
+
+    private mutating func string() throws -> [UInt8] {
+        guard take(0x22) else { throw invalid }
+        var decoded: [UInt8] = []
+        while let byte = next {
+            offset += 1
+            switch byte {
+            case 0x22:
+                return decoded
+            case 0x5C:
+                guard let escaped = next else { throw invalid }
+                offset += 1
+                switch escaped {
+                case 0x22, 0x2F, 0x5C: decoded.append(escaped)
+                case 0x62: decoded.append(0x08)
+                case 0x66: decoded.append(0x0C)
+                case 0x6E: decoded.append(0x0A)
+                case 0x72: decoded.append(0x0D)
+                case 0x74: decoded.append(0x09)
+                case 0x75: decoded.append(contentsOf: try unicodeEscape().utf8)
+                default: throw invalid
+                }
+            case 0x00...0x1F:
+                throw invalid
+            default:
+                decoded.append(byte)
+            }
+        }
+        throw invalid
+    }
+
+    private mutating func unicodeEscape() throws -> Unicode.Scalar {
+        let first = try hexCodeUnit()
+        var codePoint = first
+        if (0xD800...0xDBFF).contains(first) {
+            guard take(0x5C), take(0x75) else { throw invalid }
+            let second = try hexCodeUnit()
+            guard (0xDC00...0xDFFF).contains(second) else { throw invalid }
+            codePoint = 0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00)
+        }
+        guard let scalar = Unicode.Scalar(codePoint) else { throw invalid }
+        return scalar
+    }
+
+    private mutating func hexCodeUnit() throws -> UInt32 {
+        var result: UInt32 = 0
+        for _ in 0..<4 {
+            guard let byte = next else { throw invalid }
+            let digit: UInt8
+            switch byte {
+            case 0x30...0x39: digit = byte - 0x30
+            case 0x41...0x46: digit = byte - 0x41 + 10
+            case 0x61...0x66: digit = byte - 0x61 + 10
+            default: throw invalid
+            }
+            offset += 1
+            result = (result << 4) | UInt32(digit)
+        }
+        return result
     }
 }
 
