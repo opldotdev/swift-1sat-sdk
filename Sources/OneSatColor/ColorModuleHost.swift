@@ -101,6 +101,15 @@ public enum ColorModuleHost {
         return assetID
     }
 
+    /// Runs an app's `internalizeAction` that inserts into a `p color` basket (an AMM buy's
+    /// payout) through the module: each receipt is checked and stored encrypted and tagged. The
+    /// public entry for a host outside this package; `ColorInternalize` is package-internal.
+    public static func internalizeAction(
+        _ ctx: OneColorContext, request: WalletInternalizeActionRequest
+    ) async throws -> WalletInternalizeActionResult {
+        try await ColorInternalize.run(ctx, request: request)
+    }
+
     /// Runs a `p color plan` `createAction`. `approve` sees what the signed transaction sends and
     /// throws to decline, which aborts the action and releases its inputs. Errors are the
     /// module's own; one after broadcast (the topic submission) is thrown as the module throws it.

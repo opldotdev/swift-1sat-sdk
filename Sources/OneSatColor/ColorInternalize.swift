@@ -55,7 +55,7 @@ package enum ColorInternalize {
     /// refused; each basket insertion into a `p color` basket is a receipt, checked as above, and
     /// keeps its tags with the derivation-suffix tag added; the request is otherwise passed on as
     /// given, `seekPermission` included.
-    public static func run(
+    package static func run(
         _ ctx: OneColorContext, request: WalletInternalizeActionRequest
     ) async throws -> WalletInternalizeActionResult {
         if request.labels.contains(where: { $0.utf8.starts(with: "\(ColorIdentifiers.basketNamespace) ".utf8) }) {

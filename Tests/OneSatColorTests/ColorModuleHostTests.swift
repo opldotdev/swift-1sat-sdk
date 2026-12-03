@@ -7,7 +7,7 @@ import BSVWallet
 import OneSatTemplates
 @testable import OneSatColor
 
-/// `ColorModuleHost.createAction` and `ColorInternalize.run(_:request:)`: the color module's
+/// `ColorModuleHost.createAction` and `ColorModuleHost.internalizeAction`: the color module's
 /// `createAction` and `internalizeAction` (TS 0.2.3, no profiles) as a wallet hosting the module
 /// runs them for an app, here an AMM swap's sell (stage the tokens to the pool) and its buy
 /// (take the payout into the asset's value basket).
@@ -103,7 +103,7 @@ final class ColorModuleHostTests: XCTestCase {
             )))]
         )
         XCTAssertTrue(ColorModuleHost.isColorInternalize(internalize))
-        let accepted = try await ColorInternalize.run(world.bob.ctx, request: internalize)
+        let accepted = try await ColorModuleHost.internalizeAction(world.bob.ctx, request: internalize)
         XCTAssertTrue(accepted.accepted)
         let internalized = await world.bob.wallet.internalized
         let filed = try XCTUnwrap(internalized.last)
@@ -214,7 +214,7 @@ final class ColorModuleHostTests: XCTestCase {
         )
         XCTAssertTrue(ColorModuleHost.isColorInternalize(request))
         do {
-            _ = try await ColorInternalize.run(world.bob.ctx, request: request)
+            _ = try await ColorModuleHost.internalizeAction(world.bob.ctx, request: request)
             XCTFail("expected a refusal")
         } catch {
             XCTAssertEqual((error as? ColorError)?.errorDescription, "BRC-207: p color labels have no meaning in internalizeAction")
