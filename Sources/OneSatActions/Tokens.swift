@@ -9,6 +9,8 @@ import OneSatSweep
 
 /// BSV-21 transfer from `packages/actions/src/tokens/index.ts` `sendBsv21`.
 public enum Tokens {
+    public typealias CancelRequest = Ordinals.CancelRequest
+
     public struct Recipient: Sendable {
         public let amount: UInt64
         public let destination: Destination
@@ -479,6 +481,72 @@ public enum Tokens {
             return await ActionResult.submitting(result) {
                 try await bsv21.submitTransfer(tx: $0, tokenId: request.tokenId)
             }
+        } catch let error as OneSatActionError {
+            return ActionResult.failure(error)
+        } catch {
+            return ActionResult.failure(describing: error)
+        }
+    }
+
+    /// Prepares an OrdLock v2 cancellation returning the token to a fresh P1SAT key.
+    public static func buildCancel(
+        _ ctx: OneSatContext,
+        _ request: CancelRequest
+    ) async throws -> (prepared: Ordinals.PreparedAction, signing: CustomInstructions) {
+        let listing = request.listing
+        guard let token = try ListingToken.listedTransfer(listing) else {
+            throw OneSatActionError.notATokenListing
+        }
+        guard let instructions = listing.customInstructions, !instructions.isEmpty else {
+            throw OneSatActionError.missingCustomInstructions
+        }
+
+        let keyID = listing.outpoint.description
+        let address = try Ordinals.cancelAddress(
+            identity: ctx.identity, outpoint: keyID, network: ctx.chain.network
+        )
+        let recipient = try ActionScript.payToPublicKeyHash(address)
+        var outputs = [try token.returnOutput(recipient: recipient, keyID: keyID)]
+        if case .bsv21(let id, _) = token {
+            guard let services = ctx.bsv21 else { throw OneSatActionError.servicesRequired }
+            let status = try await services.cancelTokenStatus(tokenId: id.text)
+            guard status.isActive == true else { throw OneSatActionError.tokenNotActive }
+            if let fee = status.feePerOutput, fee > 0, let address = status.feeAddress, !address.isEmpty {
+                try outputs.append(WalletCreateActionOutput(
+                    lockingScript: ActionScript.payToPublicKeyHash(address).bytes,
+                    satoshis: fee,
+                    outputDescription: "Overlay processing fee",
+                    tags: ["fee:overlay"]
+                ))
+            }
+        }
+
+        let labels = OneSatConstants.assetID(in: listing.tags).flatMap { id in
+            id.isEmpty ? nil : [OneSatConstants.inputAssetLabel(basket: OneSatConstants.ordinalsBasket, id: id)]
+        } ?? []
+        let prepared = Ordinals.PreparedAction(
+            description: "Cancel token listing",
+            inputs: [
+                try WalletCreateActionInput(
+                    outpoint: listing.outpoint,
+                    inputDescription: "Listed token",
+                    unlockingScriptLength: UInt32(OrdLockV2.cancelUnlockLength)
+                ),
+            ],
+            outputs: outputs,
+            labels: labels,
+            signers: []
+        )
+        return (prepared, try CustomInstructions.parse(instructions))
+    }
+
+    public static func cancelListing(_ ctx: OneSatContext, _ request: CancelRequest) async -> ActionResult {
+        do {
+            let built = try await buildCancel(ctx, request)
+            return try await Ordinals.executeCancel(
+                ctx, request, prepared: built.prepared, protocolID: built.signing.protocolID,
+                keyID: built.signing.keyID, counterparty: built.signing.counterparty
+            )
         } catch let error as OneSatActionError {
             return ActionResult.failure(error)
         } catch {

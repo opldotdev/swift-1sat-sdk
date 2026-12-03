@@ -43,4 +43,10 @@ extension Bsv21Client {
             icon: details.token.icon
         )
     }
+
+    /// Reads only the overlay status needed for token listing cancellation.
+    public func cancelTokenStatus(tokenID: String) async throws -> Tokens.OverlayStatus {
+        let status = try await tokenDetails(tokenID: tokenID).status
+        return .init(isActive: status.isActive, feeAddress: status.feeAddress, feePerOutput: status.feePerOutput)
+    }
 }

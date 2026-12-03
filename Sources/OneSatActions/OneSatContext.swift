@@ -26,6 +26,9 @@ public protocol Bsv21ActionServices: Sendable {
     /// cache with the answer; without it, it may answer from that cache. Every action that gates
     /// on the status (send, purchase, mint) asks for `fresh`, as the TS actions do.
     func tokenDetails(tokenId: String, fresh: Bool) async throws -> Bsv21TokenDetails
+    /// Fresh status for token listing cancellation, whose overlay fee fields may be absent.
+    /// Adapters backed by `Bsv21Client` can forward to its `cancelTokenStatus(tokenID:)` helper.
+    func cancelTokenStatus(tokenId: String) async throws -> Tokens.OverlayStatus
     /// POST /{tokenId}/outputs/status: one state per outpoint, in request order, with each
     /// outpoint echoed exactly as sent.
     func outputStatus(tokenId: String, outpoints: [String]) async throws -> [Tokens.OutputStatus]
@@ -38,6 +41,13 @@ public protocol Bsv21ActionServices: Sendable {
     /// POST /overlay/submit with `X-Topics: tm_bsv21`: a deploy, so the indexer discovers the new
     /// token (`OverlayClient.submitBsv21Discovery` in `@1sat/client`).
     func submitDiscovery(tx: [UInt8]) async throws
+}
+
+public extension Bsv21ActionServices {
+    func cancelTokenStatus(tokenId: String) async throws -> Tokens.OverlayStatus {
+        let details = try await tokenDetails(tokenId: tokenId, fresh: true)
+        return .init(isActive: details.isActive, feeAddress: details.feeAddress, feePerOutput: details.feePerOutput)
+    }
 }
 
 public struct Bsv21TokenDetails: Equatable, Sendable {
