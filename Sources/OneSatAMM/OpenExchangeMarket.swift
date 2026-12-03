@@ -271,27 +271,36 @@ public struct OpenExchangeCandle: Equatable, Sendable {
     /// The bucket's trades.
     public let trades: Double
 
-    static func readRows(_ body: [UInt8], url: String) throws -> [OpenExchangeCandle] {
+    static func readRows(
+        _ body: [UInt8], url: String, timeframe: OpenExchangeCandleTimeframe
+    ) throws -> [OpenExchangeCandle] {
         guard let json = String(bytes: body, encoding: .utf8) else {
             throw OpenExchangeError.failed("GET \(url): candle response is not UTF-8")
         }
         let decoder = JSONDecoder()
         let source = json as NSString
-        // Match whole JSON strings, optionally followed by a colon and a number. Quoting
-        // just the amount literals preserves their digits for BigInt and leaves t and n numeric.
+        // Preserve amount digits for BigInt. Replace numeric t and n with indices into
+        // their original literals so JSONDecoder cannot round a fractional value to an integer.
         let tokens = try NSRegularExpression(
             pattern: #"("(?:[^"\\]++|\\.)*+")(?:[ \t\r\n]*:[ \t\r\n]*(-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)(?=[ \t\r\n]*[,}]))?"#
         )
         let amountKeys: Set<String> = ["sats", "tokens", "volumeSats", "volumeTokens"]
+        var integerLiterals: [String] = []
         var result = ""
         var start = 0
         for match in tokens.matches(in: json, range: NSRange(location: 0, length: source.length)) {
             let number = match.range(at: 2)
             guard number.location != NSNotFound else { continue }
             let key = try decoder.decode(String.self, from: Data(source.substring(with: match.range(at: 1)).utf8))
-            guard amountKeys.contains(key) else { continue }
+            guard amountKeys.contains(key) || key == "t" || key == "n" else { continue }
             result += source.substring(with: NSRange(location: start, length: number.location - start))
-            result += "\"\(source.substring(with: number))\""
+            let literal = source.substring(with: number)
+            if amountKeys.contains(key) {
+                result += "\"\(literal)\""
+            } else {
+                result += String(integerLiterals.count)
+                integerLiterals.append(literal)
+            }
             start = NSMaxRange(number)
         }
         result += source.substring(from: start)
@@ -300,15 +309,23 @@ public struct OpenExchangeCandle: Equatable, Sendable {
         guard case .array(let rows) = value else {
             throw OpenExchangeError.failed("GET \(url): expected a top-level JSON array of candles")
         }
-        return try rows.compactMap(read)
+        return try rows.compactMap { try read($0, integerLiterals: integerLiterals, timeframe: timeframe) }
     }
 
     /// Skip rows with a missing price or start.
-    private static func read(_ r: JSONValue) throws -> OpenExchangeCandle? {
+    private static func read(
+        _ r: JSONValue, integerLiterals: [String], timeframe: OpenExchangeCandleTimeframe
+    ) throws -> OpenExchangeCandle? {
         guard case .object = r else { return nil }
         func price(_ key: String) throws -> AMMPricePair? {
             let sats = try amount(r[key]?["sats"], field: "\(key).sats")
             let tokens = try amount(r[key]?["tokens"], field: "\(key).tokens")
+            if let sats, sats < 0 {
+                throw OpenExchangeError.failed("Candle \(key).sats: expected a nonnegative amount")
+            }
+            if let tokens, tokens <= 0 {
+                throw OpenExchangeError.failed("Candle \(key).tokens: expected a positive amount")
+            }
             guard let sats, let tokens else { return nil }
             return AMMPricePair(sats: sats, tokens: tokens)
         }
@@ -316,17 +333,46 @@ public struct OpenExchangeCandle: Equatable, Sendable {
         let high = try price("h")
         let low = try price("l")
         let close = try price("c")
+        guard let open, let high, let low, let close, let start = r["t"] else { return nil }
+        guard let startIndex = start.int else {
+            throw OpenExchangeError.failed("Candle t: expected an exact nonnegative integer")
+        }
+        let t = try exactInteger(integerLiterals[startIndex], field: "t")
+        guard t.truncatingRemainder(dividingBy: timeframe.milliseconds) == 0 else {
+            throw OpenExchangeError.failed("Candle t: expected alignment to \(timeframe.rawValue)")
+        }
         let volumeSats = try amount(r["volumeSats"], field: "volumeSats")
         let volumeTokens = try amount(r["volumeTokens"], field: "volumeTokens")
-        guard let open, let high, let low, let close, case .number(let t)? = r["t"] else { return nil }
         guard let volumeSats, let volumeTokens else {
             throw OpenExchangeError.failed("Candle: expected volumeSats and volumeTokens")
         }
+        let trades = try r["n"]?.int.map { try exactInteger(integerLiterals[$0], field: "n") } ?? 0
         return OpenExchangeCandle(
             t: t, open: open, high: high, low: low, close: close,
             volumeSats: volumeSats, volumeTokens: volumeTokens,
-            trades: OpenExchangeTokenStats.finite(r["n"]) ?? 0
+            trades: trades
         )
+    }
+
+    private static func exactInteger(_ literal: String, field: String) throws -> Double {
+        let error = OpenExchangeError.failed("Candle \(field): expected an exact nonnegative integer")
+        guard let number = Double(literal), number.isFinite, number >= 0,
+              let integer = BigInt(exactly: number) else { throw error }
+        let parts = literal.split { $0 == "e" || $0 == "E" }
+        let mantissa = parts[0].split(separator: ".")
+        let fraction = mantissa.count == 2 ? mantissa[1] : ""
+        let digits = (mantissa[0].drop(while: { $0 == "-" }) + fraction).drop(while: { $0 == "0" })
+        if digits.isEmpty { return 0 }
+
+        // Compare the significands and decimal shift against the exact integer carried by Double.
+        let expected = integer.description
+        let shared = min(digits.count, expected.count)
+        let exponent = parts.count == 2 ? Int(parts[1]) : 0
+        guard exponent == expected.count - digits.count + fraction.count,
+              digits.prefix(shared) == expected.prefix(shared),
+              digits.dropFirst(shared).allSatisfy({ $0 == "0" }),
+              expected.dropFirst(shared).allSatisfy({ $0 == "0" }) else { throw error }
+        return number
     }
 
     private static func amount(_ value: JSONValue?, field: String) throws -> BigInt? {
@@ -358,6 +404,10 @@ extension OpenExchange {
         _ tokenId: String, timeframe: OpenExchangeCandleTimeframe, from: Int64, to: Int64,
         series: OpenExchangeCandleSeries? = nil
     ) async throws -> [OpenExchangeCandle] {
+        let safeTimestamps: ClosedRange<Int64> = 0...9_007_199_254_740_991
+        guard safeTimestamps.contains(from), safeTimestamps.contains(to) else {
+            throw OpenExchangeError.failed("Candles from and to must be JavaScript safe nonnegative integers")
+        }
         do {
             let seriesQuery = series.map { "&series=\($0.rawValue)" } ?? ""
             let url = "\(OpenExchangeURLs.trimTrailingSlashes(try tokenBase(tokenId)))/candles?tf=\(timeframe.rawValue)&from=\(from)&to=\(to)\(seriesQuery)"
@@ -366,7 +416,7 @@ extension OpenExchange {
                 Self.logHTTP("candles", url: url, status: response.statusCode, body: response.body)
                 throw OpenExchangeError.failed("GET \(url): \(response.statusCode) \(Self.preview(response.body))")
             }
-            return try OpenExchangeCandle.readRows(response.body, url: url)
+            return try OpenExchangeCandle.readRows(response.body, url: url, timeframe: timeframe)
         } catch {
             throw OpenExchangeError.of(error)
         }

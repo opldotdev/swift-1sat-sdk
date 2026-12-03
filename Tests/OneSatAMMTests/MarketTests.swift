@@ -605,6 +605,76 @@ final class OpenExchangeMarketReadTests: XCTestCase {
         XCTAssertEqual(urls, [url, "\(url)&series=fill"])
     }
 
+    func testCandlesSkipsIncompleteRowsBeforeReadingVolume() async throws {
+        let http = StubHTTP()
+        let url = "https://swap.example/@\(T)/amm/candles?tf=1m&from=0&to=60000"
+        let exchange = try OpenExchange(origin: "https://swap.example", http: http)
+        let price = #"{"sats":0,"tokens":1}"#
+        let prices = #""o":\#(price),"h":\#(price),"l":\#(price),"c":\#(price)"#
+        let valid = "{\(prices),\"t\":0.0,\"volumeSats\":0,\"volumeTokens\":1,\"n\":1e1}"
+        for incomplete in ["{\"t\":0,\"volumeSats\":null}", "{\(prices),\"volumeSats\":null}"] {
+            await http.json(url, "[\(incomplete),\(valid)]")
+            let candles = try await exchange.candles(T, timeframe: .oneMinute, from: 0, to: 60_000)
+            let zeroPrice = AMMPricePair(sats: 0, tokens: 1)
+            XCTAssertEqual(candles, [
+                OpenExchangeCandle(
+                    t: 0, open: zeroPrice, high: zeroPrice, low: zeroPrice, close: zeroPrice,
+                    volumeSats: 0, volumeTokens: 1, trades: 10
+                ),
+            ])
+        }
+    }
+
+    func testCandlesRejectsInvalidPricesAndIntegers() async throws {
+        let http = StubHTTP()
+        let url = "https://swap.example/@\(T)/amm/candles?tf=5m&from=0&to=600000"
+        let exchange = try OpenExchange(origin: "https://swap.example", http: http)
+        let cases = [
+            (1, 0, "0", "1", "Candle o.tokens: expected a positive amount"),
+            (1, -1, "0", "1", "Candle o.tokens: expected a positive amount"),
+            (-1, 1, "0", "1", "Candle o.sats: expected a nonnegative amount"),
+            (1, 1, "60000.5", "1", "Candle t: expected an exact nonnegative integer"),
+            (1, 1, "300000.0000000000001", "1", "Candle t: expected an exact nonnegative integer"),
+            (1, 1, "-300000", "1", "Candle t: expected an exact nonnegative integer"),
+            (1, 1, "60000", "1", "Candle t: expected alignment to 5m"),
+            (1, 1, "300000", "-1", "Candle n: expected an exact nonnegative integer"),
+            (1, 1, "300000", "1e-400", "Candle n: expected an exact nonnegative integer"),
+            (1, 1, "300000", "9007199254740993", "Candle n: expected an exact nonnegative integer"),
+        ]
+        for (sats, tokens, t, n, message) in cases {
+            await http.json(url, """
+            [{"t":\(t),"o":{"sats":\(sats),"tokens":\(tokens)},"h":{"sats":1,"tokens":1},
+              "l":{"sats":1,"tokens":1},"c":{"sats":1,"tokens":1},"volumeSats":1,"volumeTokens":1,"n":\(n)}]
+            """)
+            do {
+                _ = try await exchange.candles(T, timeframe: .fiveMinutes, from: 0, to: 600_000)
+                XCTFail("Expected \(message)")
+            } catch {
+                XCTAssertEqual(error as? OpenExchangeError, .failed(message))
+            }
+        }
+    }
+
+    func testCandlesValidatesQueryBoundsBeforeSending() async throws {
+        let http = StubHTTP()
+        let max: Int64 = 9_007_199_254_740_991
+        let url = "https://swap.example/@\(T)/amm/candles?tf=1m&from=\(max - 60_000)&to=\(max)"
+        await http.json(url, "[]")
+        let exchange = try OpenExchange(origin: "https://swap.example", http: http)
+        let candles = try await exchange.candles(T, timeframe: .oneMinute, from: max - 60_000, to: max)
+        XCTAssertEqual(candles, [])
+        for (from, to) in [(-1, 0), (0, -1), (max + 1, max), (max, max + 1)] {
+            do {
+                _ = try await exchange.candles(T, timeframe: .oneMinute, from: from, to: to)
+                XCTFail("Expected out-of-range query bounds to throw")
+            } catch {
+                XCTAssertEqual(error as? OpenExchangeError, .failed("Candles from and to must be JavaScript safe nonnegative integers"))
+            }
+        }
+        let urls = await http.urls
+        XCTAssertEqual(urls, [url])
+    }
+
     func testCandlesRejectsObjectResponse() async throws {
         let http = StubHTTP()
         let url = "https://swap.example/@\(T)/amm/candles?tf=1m&from=0&to=60000"
