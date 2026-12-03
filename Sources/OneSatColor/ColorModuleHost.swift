@@ -1,6 +1,7 @@
 import Foundation
 import BSVTransaction
 import BSVWallet
+import ToolboxStorage
 
 /// The color module's `createAction` (`@bsv/color-permission-module` 0.2.3, without profiles) for
 /// a wallet that hosts the module: an app's `createAction` that carries a `p color plan` is
@@ -49,8 +50,16 @@ public enum ColorModuleHost {
         }
     }
 
+    /// Read as storage files names (trimmed and lowercased), so a spelling such as
+    /// `" P Color …"` is routed to the module, and refused there, rather than reaching a reserved
+    /// basket unchecked.
     static func isColorLabel(_ text: String) -> Bool {
-        text.utf8.starts(with: "\(ColorIdentifiers.basketNamespace) ".utf8)
+        storageName(text).utf8.starts(with: "\(ColorIdentifiers.basketNamespace) ".utf8)
+    }
+
+    /// A basket or label as storage files it; out-of-range lengths are left for storage to refuse.
+    static func storageName(_ text: String) -> String {
+        (try? ActionBatchWire.identifier(text, name: "name")) ?? text
     }
 
     static func isPlanLabel(_ text: String) -> Bool {
@@ -97,6 +106,9 @@ public enum ColorModuleHost {
             if options.returnTransactionIDOnly == true || options.signAndProcess == false {
                 throw ColorError.message("this wallet signs, processes and returns a p color action in one call")
             }
+            if options.trustSelf != nil || options.knownTransactionIDs?.isEmpty == false {
+                throw ColorError.message("this wallet does not take trustSelf or knownTxids on a p color action")
+            }
         }
         return assetID
     }
@@ -104,10 +116,36 @@ public enum ColorModuleHost {
     /// Runs an app's `internalizeAction` that inserts into a `p color` basket (an AMM buy's
     /// payout) through the module: each receipt is checked and stored encrypted and tagged. The
     /// public entry for a host outside this package; `ColorInternalize` is package-internal.
+    ///
+    /// Refused before anything is filed: a request that also carries a `wallet payment` (this
+    /// path does not run the wallet's BRC-29 ownership check, so those go in their own
+    /// `internalizeAction`), two remittances for one output, and a `p color` basket or label not
+    /// spelled as storage files it.
     public static func internalizeAction(
         _ ctx: OneColorContext, request: WalletInternalizeActionRequest
     ) async throws -> WalletInternalizeActionResult {
-        try await ColorInternalize.run(ctx, request: request)
+        try checkHosted(request)
+        return try await ColorInternalize.run(ctx, request: request)
+    }
+
+    static func checkHosted(_ request: WalletInternalizeActionRequest) throws {
+        var seen = Set<UInt32>()
+        for output in request.outputs {
+            guard seen.insert(output.outputIndex).inserted else {
+                throw ColorError.message("output \(output.outputIndex) is named more than once")
+            }
+            switch output.remittance {
+            case .walletPayment:
+                throw ColorError.message("a p color receipt is taken in without wallet payments; internalize those separately")
+            case .basketInsertion(let insertion):
+                if isColorLabel(insertion.basket), storageName(insertion.basket) != insertion.basket {
+                    throw ColorError.message("p color basket names must be lowercase with no surrounding whitespace")
+                }
+            }
+        }
+        if request.labels.contains(where: isColorLabel) {
+            throw ColorError.message("p color labels have no meaning in internalizeAction")
+        }
     }
 
     /// Runs a `p color plan` `createAction`. `approve` sees what the signed transaction sends and

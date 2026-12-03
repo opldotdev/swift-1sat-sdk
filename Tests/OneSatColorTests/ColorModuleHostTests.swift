@@ -187,6 +187,10 @@ final class ColorModuleHostTests: XCTestCase {
              try WalletCreateActionRequest(description: "x", inputs: [input], outputs: outputs, labels: plan, options: try options())),
             ("BRC-207: this wallet broadcasts a p color action itself",
              try WalletCreateActionRequest(description: "x", outputs: outputs, labels: plan, options: try options(noSend: true))),
+            ("BRC-207: this wallet does not take trustSelf or knownTxids on a p color action",
+             try WalletCreateActionRequest(description: "x", outputs: outputs, labels: plan, options: try WalletCreateActionOptions(
+                acceptDelayedBroadcast: false, trustSelf: .known, randomizeOutputs: false
+             ))),
         ]
         for (message, request) in cases {
             do {
@@ -218,6 +222,48 @@ final class ColorModuleHostTests: XCTestCase {
             XCTFail("expected a refusal")
         } catch {
             XCTAssertEqual((error as? ColorError)?.errorDescription, "BRC-207: p color labels have no meaning in internalizeAction")
+        }
+        let internalized = await world.bob.wallet.internalized
+        XCTAssertTrue(internalized.isEmpty)
+    }
+
+    /// The host path does not run the wallet's BRC-29 check, so a wallet payment beside a receipt,
+    /// two remittances for one output and a reserved basket not spelled as storage files it are
+    /// refused before anything is filed.
+    func test_hostedInternalizeRefusesWhatItCannotCheck() async throws {
+        let world = try ColorWorld()
+        let assetID = try await deploy(world.alice)
+        let (tokenOutput, receipt) = try payout(assetID, amount: 10, from: world.alice, to: world.bob)
+        let created = try await ColorModuleHost.createAction(
+            world.alice.ctx,
+            request: try WalletCreateActionRequest(description: "x", outputs: [tokenOutput], labels: try planLabels(assetID), options: try options())
+        ) { _ in }
+        let atomic = try XCTUnwrap(created.transaction)
+        let basket = ColorIdentifiers.basket(assetID, role: .value)
+        let insertion = WalletInternalizeOutput(outputIndex: 0, remittance: .basketInsertion(try WalletBasketInsertion(
+            basket: basket, customInstructions: receipt.customInstructions
+        )))
+        let payment = WalletInternalizeOutput(outputIndex: 1, remittance: .walletPayment(try WalletPaymentRemittance(
+            derivationPrefix: try WalletBase64Data(base64: "AAAA"),
+            derivationSuffix: try WalletBase64Data(base64: "AAAA"),
+            senderIdentityKey: world.alice.identity.publicKey
+        )))
+        let cases: [([WalletInternalizeOutput], String)] = [
+            ([insertion, payment], "BRC-207: a p color receipt is taken in without wallet payments; internalize those separately"),
+            ([insertion, insertion], "BRC-207: output 0 is named more than once"),
+            ([WalletInternalizeOutput(outputIndex: 0, remittance: .basketInsertion(try WalletBasketInsertion(
+                basket: " " + basket.uppercased(), customInstructions: receipt.customInstructions
+            )))], "BRC-207: p color basket names must be lowercase with no surrounding whitespace"),
+        ]
+        for (outputs, message) in cases {
+            let request = try WalletInternalizeActionRequest(transaction: atomic, description: "x", labels: [], outputs: outputs)
+            XCTAssertTrue(ColorModuleHost.isColorInternalize(request))
+            do {
+                _ = try await ColorModuleHost.internalizeAction(world.bob.ctx, request: request)
+                XCTFail("expected a refusal: \(message)")
+            } catch {
+                XCTAssertEqual((error as? ColorError)?.errorDescription, message)
+            }
         }
         let internalized = await world.bob.wallet.internalized
         XCTAssertTrue(internalized.isEmpty)
