@@ -417,7 +417,7 @@ public struct OpenExchangeCandle: Equatable, Sendable {
             digits = digits.dropLast(-shift)
         }
         // An amount is at most 78 digits (2^256); a larger exponent is malformed, not a number to expand.
-        guard digits.count + max(shift, 0) <= 78, let significand = BigInt(digits) else { return nil }
+        guard digits.count <= 78, shift <= 78 - digits.count, let significand = BigInt(digits) else { return nil }
         let amount = shift > 0 ? significand * BigInt(10).power(shift) : significand
         return negative ? -amount : amount
     }
