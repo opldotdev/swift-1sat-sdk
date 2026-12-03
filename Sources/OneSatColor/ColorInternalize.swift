@@ -28,38 +28,8 @@ package enum ColorInternalize {
     package static func run(
         _ ctx: OneColorContext, atomicBEEF: [UInt8], outputs: [Output], description: String, labels: [String]
     ) async throws -> Bool {
-        let (subjectID, beef, subject) = try ColorBEEF.open(atomicBEEF)
-        let txid = subjectID.displayHex
-        let colored = outputs.compactMap { output -> (UInt32, String, String)? in
-            guard case let .basketInsertion(index, basket, instructions) = output, basket.utf8.starts(with: "p color ".utf8) else { return nil }
-            return (index, basket, instructions)
-        }
-        var remittances: [UInt32: WalletBasketInsertion] = [:]
-        if !colored.isEmpty {
-            let overlay = try ctx.requireOverlay()
-            for (index, basket, instructions) in colored {
-                _ = try ColorReceipt.check(subject: subject, outputIndex: Int(index), basket: basket, customInstructions: instructions)
-            }
-            if try beef.entry(for: subjectID, limits: ColorBEEF.limits.transactionLimits)?.merklePathIndex == nil {
-                try ColorModule.assertUnlocks(subject, in: beef)
-                for assetID in try ColorModule.involvedAssets(subject, txid: txid, in: beef) {
-                    try await ColorModule.assertSupportedAsset(overlay, assetID)
-                }
-            }
-            for (index, basket, instructions) in colored {
-                _ = try await ColorModule.verifyReceipt(
-                    ctx, overlay: overlay, transaction: subject, txid: txid, outputIndex: index,
-                    basket: basket, customInstructions: instructions
-                )
-                remittances[index] = try WalletBasketInsertion(
-                    basket: basket,
-                    customInstructions: try await ColorMetadata.encrypt(instructions, identity: ctx.identity),
-                    tags: ColorModule.withSuffixTag(nil)
-                )
-            }
-        }
         let request = try WalletInternalizeActionRequest(
-            transaction: try ColorBEEF.atomic(subjectID, in: beef),
+            transaction: try AtomicBEEF(bytes: atomicBEEF, limits: ColorBEEF.limits, transactionOrder: .any),
             description: description,
             labels: labels,
             outputs: try outputs.map { output in
@@ -71,12 +41,72 @@ package enum ColorInternalize {
                         senderIdentityKey: try PublicKey(try Hex.decode(sender, maximumDecodedByteCount: 33))
                     )))
                 case let .basketInsertion(index, basket, instructions):
-                    let insertion = try remittances[index] ?? WalletBasketInsertion(basket: basket, customInstructions: instructions)
-                    return WalletInternalizeOutput(outputIndex: index, remittance: .basketInsertion(insertion))
+                    return WalletInternalizeOutput(outputIndex: index, remittance: .basketInsertion(
+                        try WalletBasketInsertion(basket: basket, customInstructions: instructions)
+                    ))
                 }
             }
         )
-        return try await ctx.storage.colorInternalizeAction(ctx.auth, request).accepted
+        return try await run(ctx, request: request).accepted
+    }
+
+    /// The module's `internalizeAction` (TS 0.2.3, without profiles) over a wallet request, for a
+    /// host that routes an app's `internalizeAction` through the module: `p color` labels are
+    /// refused; each basket insertion into a `p color` basket is a receipt, checked as above, and
+    /// keeps its tags with the derivation-suffix tag added; the request is otherwise passed on as
+    /// given, `seekPermission` included.
+    package static func run(
+        _ ctx: OneColorContext, request: WalletInternalizeActionRequest
+    ) async throws -> WalletInternalizeActionResult {
+        if request.labels.contains(where: { $0.utf8.starts(with: "\(ColorIdentifiers.basketNamespace) ".utf8) }) {
+            throw ColorError.message("p color labels have no meaning in internalizeAction")
+        }
+        let (subjectID, beef, subject) = try ColorBEEF.open(try request.transaction.serialized(limits: ColorBEEF.limits))
+        let txid = subjectID.displayHex
+        let colored = request.outputs.compactMap { output -> (UInt32, WalletBasketInsertion)? in
+            guard case let .basketInsertion(insertion) = output.remittance,
+                  insertion.basket.utf8.starts(with: "\(ColorIdentifiers.basketNamespace) ".utf8) else { return nil }
+            return (output.outputIndex, insertion)
+        }
+        var remittances: [UInt32: WalletBasketInsertion] = [:]
+        if !colored.isEmpty {
+            let overlay = try ctx.requireOverlay()
+            for (index, insertion) in colored {
+                _ = try ColorReceipt.check(
+                    subject: subject, outputIndex: Int(index), basket: insertion.basket,
+                    customInstructions: insertion.customInstructions ?? ""
+                )
+            }
+            if try beef.entry(for: subjectID, limits: ColorBEEF.limits.transactionLimits)?.merklePathIndex == nil {
+                try ColorModule.assertUnlocks(subject, in: beef)
+                for assetID in try ColorModule.involvedAssets(subject, txid: txid, in: beef) {
+                    try await ColorModule.assertSupportedAsset(overlay, assetID)
+                }
+            }
+            for (index, insertion) in colored {
+                let instructions = insertion.customInstructions ?? ""
+                _ = try await ColorModule.verifyReceipt(
+                    ctx, overlay: overlay, transaction: subject, txid: txid, outputIndex: index,
+                    basket: insertion.basket, customInstructions: instructions
+                )
+                remittances[index] = try WalletBasketInsertion(
+                    basket: insertion.basket,
+                    customInstructions: try await ColorMetadata.encrypt(instructions, identity: ctx.identity),
+                    tags: ColorModule.withSuffixTag(insertion.tags)
+                )
+            }
+        }
+        let filed = try WalletInternalizeActionRequest(
+            transaction: try ColorBEEF.atomic(subjectID, in: beef),
+            description: request.description,
+            labels: request.labels,
+            seekPermission: request.seekPermission,
+            outputs: request.outputs.map { output in
+                guard let insertion = remittances[output.outputIndex] else { return output }
+                return WalletInternalizeOutput(outputIndex: output.outputIndex, remittance: .basketInsertion(insertion))
+            }
+        )
+        return try await ctx.storage.colorInternalizeAction(ctx.auth, filed)
     }
 }
 

@@ -264,9 +264,9 @@ enum ColorExecutor {
 
     static func execute(
         _ ctx: OneColorContext, request: WalletCreateActionRequest, tokenInputs: [ColorManagedInput],
-        funding: ColorFunding? = nil
+        funding: ColorFunding? = nil, approve: ((Transaction) async throws -> Void)? = nil
     ) async throws -> SignedAction {
-        try await execute(ctx, request: request, funding: funding) { transaction in
+        try await execute(ctx, request: request, funding: funding, approve: approve) { transaction in
             try unlocks(transaction, inputs: tokenInputs, identity: ctx.identity)
         }
     }
@@ -274,16 +274,23 @@ enum ColorExecutor {
     /// `execute` with the caller's own inputs signed by `signCallerInputs` (input index → unlock).
     /// With `funding` (not in the TS; nil for every caller but an Open Exchange swap's staging):
     /// see `executeFunded`.
+    ///
+    /// `approve` (the module's consent in `signBound`, TS 0.2.3) sees the signed transaction before
+    /// it is processed; a throw aborts the action, which releases its inputs.
     static func execute(
         _ ctx: OneColorContext, request: WalletCreateActionRequest, funding: ColorFunding? = nil,
+        approve: ((Transaction) async throws -> Void)? = nil,
         signCallerInputs: (Transaction) throws -> [Int: Script]
     ) async throws -> SignedAction {
         if let funding, !funding.coins.isEmpty {
-            return try await executeFunded(ctx, request: request, funding: funding, signCallerInputs: signCallerInputs)
+            return try await executeFunded(
+                ctx, request: request, funding: funding, approve: approve, signCallerInputs: signCallerInputs
+            )
         }
         let funded = try await ctx.storage.colorCreateAction(ctx.auth, request)
         do {
             let signed = try sign(ctx, funded: funded, request: request, signCallerInputs: signCallerInputs)
+            try await approve?(signed.transaction)
             let processed = try await ctx.storage.processAction(ctx.auth, try signed.processRequest())
             try requireSent(processed)
             return signed
@@ -304,6 +311,7 @@ enum ColorExecutor {
     /// monitor.
     static func executeFunded(
         _ ctx: OneColorContext, request: WalletCreateActionRequest, funding: ColorFunding,
+        approve: ((Transaction) async throws -> Void)? = nil,
         signCallerInputs: (Transaction) throws -> [Int: Script]
     ) async throws -> SignedAction {
         let noSendChange = funding.noSendChange
@@ -327,7 +335,7 @@ enum ColorExecutor {
                 sent: noSendChange.map(\.description), used: [], unused: noSendChange.map(\.description), topUps: [],
                 fellBack: OneSatLog.message(error)
             ))
-            return try await execute(ctx, request: request, signCallerInputs: signCallerInputs)
+            return try await execute(ctx, request: request, approve: approve, signCallerInputs: signCallerInputs)
         } catch let error where WalletShortfall.of(error) != nil {
             // Storage plans the funding before it writes, so it made no action and marked no coin
             // spent (`WalletShortfall`): nothing to abort. The plain request would draw on the same
@@ -357,13 +365,14 @@ enum ColorExecutor {
             funding.observe?(ColorFundingReport(
                 sent: report.sent, used: [], unused: report.sent, topUps: [], fellBack: why
             ))
-            return try await execute(ctx, request: request, signCallerInputs: signCallerInputs)
+            return try await execute(ctx, request: request, approve: approve, signCallerInputs: signCallerInputs)
         }
         funding.observe?(report)
         // Before the send: a failure aborts the action, which releases its inputs.
         let signed: SignedAction
         do {
             signed = try sign(ctx, funded: funded, request: fundedRequest, signCallerInputs: signCallerInputs)
+            try await approve?(signed.transaction)
             let held = try await ctx.storage.processAction(ctx.auth, try signed.processRequest(isNoSend: true))
             try requireSent(held)
         } catch {
