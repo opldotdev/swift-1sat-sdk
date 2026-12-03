@@ -251,8 +251,16 @@ public enum OpenExchangeCandleTimeframe: String, CaseIterable, Sendable {
     public static let maxBuckets = 5000
 }
 
-/// `Candle` (lib/overlay.ts): one non-empty bucket of a token's fills, from the trades with
-/// `t ≤ at < t + tf`. Prices are the fills' sats per tokens (`priceOf`), in base units.
+/// The source of candle prices (`CandleSeries`, lib/overlay.ts).
+public enum OpenExchangeCandleSeries: String, Sendable {
+    /// Prices of the exchange's fills.
+    case fill
+    /// The host's price after each pool event.
+    case market
+}
+
+/// `Candle` (lib/overlay.ts): one non-empty bucket of a token's fills or pool events with
+/// `t ≤ at < t + tf`. Prices are sats per tokens, in base units.
 public struct OpenExchangeCandle: Equatable, Sendable {
     /// The bucket's start, ms since the epoch, a multiple of the timeframe.
     public let t: Double
@@ -268,15 +276,14 @@ public struct OpenExchangeCandle: Equatable, Sendable {
     /// `toCandle`: a candle, nil when it is not one (a missing price or start); throws where
     /// `wireBig` does.
     static func read(_ r: JSONValue) throws -> OpenExchangeCandle? {
-        guard case .object = r,
-              let o = try OpenExchangeTokenStats.price(r["o"]),
-              let h = try OpenExchangeTokenStats.price(r["h"]),
-              let l = try OpenExchangeTokenStats.price(r["l"]),
-              let c = try OpenExchangeTokenStats.price(r["c"]),
-              case .number(let t)? = r["t"]
-        else { return nil }
+        guard case .object = r else { return nil }
+        let open = try OpenExchangeTokenStats.price(r["o"])
+        let high = try OpenExchangeTokenStats.price(r["h"])
+        let low = try OpenExchangeTokenStats.price(r["l"])
+        let close = try OpenExchangeTokenStats.price(r["c"])
+        guard let open, let high, let low, let close, case .number(let t)? = r["t"] else { return nil }
         return OpenExchangeCandle(
-            t: t, open: o, high: h, low: l, close: c,
+            t: t, open: open, high: high, low: low, close: close,
             volumeSats: try OpenExchangeTokenStats.wireBig(r["volumeSats"]),
             volumeTokens: try OpenExchangeTokenStats.wireBig(r["volumeTokens"]),
             trades: OpenExchangeTokenStats.finite(r["n"]) ?? 0
@@ -295,14 +302,17 @@ extension OpenExchange {
         }
     }
 
-    /// H2 (`candles`, client.ts:984; `readCandles`): a token's fill candles, one per non-empty
-    /// bucket of `timeframe` over `from ≤ at < to` (ms), oldest first;
-    /// `GET <origin>/@<tokenId>/amm/candles?tf=&from=&to=`. The host refuses (400) a window of
-    /// more than `OpenExchangeCandleTimeframe.maxBuckets` buckets. Rows that are not candles are
-    /// dropped, as TS drops them.
-    public func candles(_ tokenId: String, timeframe: OpenExchangeCandleTimeframe, from: Int64, to: Int64) async throws -> [OpenExchangeCandle] {
+    /// H2 (`candles`, client.ts:984; `readCandles`): one candle per non-empty bucket of
+    /// `timeframe` over `from ≤ at < to` (ms), oldest first. Omit `series` for the host's fill
+    /// default. The host refuses windows larger than `OpenExchangeCandleTimeframe.maxBuckets`.
+    /// Incomplete rows are skipped; malformed integer values fail the read.
+    public func candles(
+        _ tokenId: String, timeframe: OpenExchangeCandleTimeframe, from: Int64, to: Int64,
+        series: OpenExchangeCandleSeries? = nil
+    ) async throws -> [OpenExchangeCandle] {
         do {
-            let url = "\(OpenExchangeURLs.trimTrailingSlashes(try tokenBase(tokenId)))/candles?tf=\(timeframe.rawValue)&from=\(from)&to=\(to)"
+            let seriesQuery = series.map { "&series=\($0.rawValue)" } ?? ""
+            let url = "\(OpenExchangeURLs.trimTrailingSlashes(try tokenBase(tokenId)))/candles?tf=\(timeframe.rawValue)&from=\(from)&to=\(to)\(seriesQuery)"
             let rows = try await getJSON(url)?.array ?? []
             return try rows.compactMap(OpenExchangeCandle.read)
         } catch {
