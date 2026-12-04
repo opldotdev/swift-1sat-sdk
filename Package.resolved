@@ -1,5 +1,5 @@
 {
-  "originHash" : "6fecd05db6543db7b99fc4c2e149f490d41eced4bcff6248c3177c90a170811b",
+  "originHash" : "346980bcc15409cb6455fc9f3dd786bfe89868de7d685a04f97f28decdfafb0d",
   "pins" : [
     {
       "identity" : "bigint",
@@ -8,6 +8,24 @@
       "state" : {
         "revision" : "e07e00fa1fd435143a2dcf8b7eec9a7710b2fdfe",
         "version" : "5.7.0"
+      }
+    },
+    {
+      "identity" : "socket.io-client-swift",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/socketio/socket.io-client-swift.git",
+      "state" : {
+        "revision" : "42da871d9369f290d6ec4930636c40672143905b",
+        "version" : "16.1.1"
+      }
+    },
+    {
+      "identity" : "starscream",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/daltoniam/Starscream",
+      "state" : {
+        "revision" : "c6bfd1af48efcc9a9ad203665db12375ba6b145a",
+        "version" : "4.0.8"
       }
     },
     {
@@ -33,7 +51,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/opldotdev/swift-sdk.git",
       "state" : {
-        "revision" : "bcfcce0286313ed64812be7a64ae62e17f3d06b9"
+        "revision" : "9a191f5f3979fcc60d9fd440b284f714ae26dab3"
       }
     },
     {
@@ -50,7 +68,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/opldotdev/swift-wallet-toolbox.git",
       "state" : {
-        "revision" : "8dd2af6a4515969d68a09d085cf9112eb9e57ba9"
+        "revision" : "572705202e82858a9ab39ad7bfc9da698f639514"
       }
     }
   ],
