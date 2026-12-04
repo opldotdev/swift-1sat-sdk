@@ -17,17 +17,32 @@ public struct OneSatScanner: AssetScanner {
     /// The 1Sat-stack API base: `OneSatAPI.baseURL(for:)` unless one is passed.
     public let baseURL: URL
     private let http: any HTTPGet
+    /// Reads source transactions only, with the larger bound they need.
+    private let sourceHTTP: any HTTPGet
     /// Maximum rows per scan. Reaching this bound is an explicit incomplete-scan error.
     private let limit: Int
 
+    /// The most a source transaction response may carry: as large as `Sweep.sourceLimits` reads.
+    /// The download and the parse share one bound, so a source the parser would read is never
+    /// refused first by the transport. Only `/1sat/beef/{txid}/tx` gets it; the owner stream and
+    /// searches keep the transport's ordinary bound.
+    public static let maximumSourceByteCount = Sweep.sourceLimits.maximumTransactionByteCount
+
+    /// - Parameters:
+    ///   - http: reads the owner stream and searches. The ordinary bounded transport unless given.
+    ///   - sourceHTTP: reads source transactions. Unless given, `http` when that was given (a test
+    ///     double serves both), else a transport bounded by ``maximumSourceByteCount``.
     public init(
         baseURL: URL? = nil,
         network: BitcoinNetwork = .mainnet,
-        http: any HTTPGet = URLSessionHTTPGet(),
+        http: (any HTTPGet)? = nil,
+        sourceHTTP: (any HTTPGet)? = nil,
         limit: Int = 10_000
     ) {
         self.baseURL = baseURL ?? OneSatAPI.baseURL(for: network)
-        self.http = http
+        self.http = http ?? URLSessionHTTPGet()
+        self.sourceHTTP = sourceHTTP ?? http
+            ?? URLSessionHTTPGet(maximumResponseBytes: OneSatScanner.maximumSourceByteCount)
         self.limit = limit
     }
 
@@ -136,8 +151,8 @@ public struct OneSatScanner: AssetScanner {
                 )
                 throw AssetScannerError.unreadableResponse
             }
-            let transaction = try Transaction(bytes: body, limits: Sweep.defaultLimits)
-            guard try transaction.transactionID(limits: Sweep.defaultLimits).displayHex == txid else {
+            let transaction = try Transaction(bytes: body, limits: Sweep.sourceLimits)
+            guard try transaction.transactionID(limits: Sweep.sourceLimits).displayHex == txid else {
                 OneSatLog.error(
                     "OneSatScanner.scan: the 1Sat indexer's source transaction for \(txid) hashes to another txid",
                     category: "OneSatSweep"
@@ -211,7 +226,7 @@ public struct OneSatScanner: AssetScanner {
     /// `GET {base}/1sat/beef/{txid}/tx`, as `BeefClient.getRawTx` in `@1sat/client` reads it.
     private func sourceTransaction(_ txid: String) async throws -> (String, [UInt8]) {
         let sourceURL = baseURL.appendingPathComponent("1sat/beef/\(txid)/tx")
-        let (status, body) = try await http.get(sourceURL)
+        let (status, body) = try await sourceHTTP.get(sourceURL)
         guard (200..<300).contains(status) else {
             throw AssetScannerError.http(
                 "OneSatScanner.scan source transaction", url: sourceURL, status: status, body: body

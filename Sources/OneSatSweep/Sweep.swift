@@ -137,8 +137,26 @@ public enum Sweep {
         SweepPlan.from(scan: try await scanner.scan(address: address))
     }
 
+    /// The largest transaction BSV consensus accepts since Genesis (`maxtxsize`), in bytes. The
+    /// same as `StorageLimits.consensusMaximumTransactionByteCount` in `swift-wallet-toolbox`.
+    public static let consensusMaximumTransactionByteCount = 1_000_000_000
+
+    /// Bounds for reading a source transaction an address's outputs came from. Consensus-sized, as
+    /// the TypeScript SDK reads any length: a 6 MB audio inscription past an earlier 1 MiB script
+    /// bound failed a whole address's migration. Only checked, never allocated.
+    public static let sourceLimits: TransactionLimits = {
+        try! TransactionLimits(
+            maximumTransactionByteCount: consensusMaximumTransactionByteCount,
+            maximumInputCount: 100_000,
+            maximumOutputCount: 100_000,
+            maximumScriptByteCount: UInt64(consensusMaximumTransactionByteCount)
+        )
+    }()
+
     /// Generous bounds for a sweep transaction. A consolidation of many small outputs can have a
-    /// lot of inputs, so the input cap is high; everything else is ordinary.
+    /// lot of inputs, so the input cap is high; everything else is ordinary. The byte bound is
+    /// also a guard: signing hashes every prevout once per input, so a sweep too large to send is
+    /// refused before that work starts.
     public static let defaultLimits: TransactionLimits = {
         try! TransactionLimits(
             maximumTransactionByteCount: 8 << 20,
