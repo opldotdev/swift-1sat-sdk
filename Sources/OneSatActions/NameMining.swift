@@ -189,7 +189,8 @@ public enum NameMiningError: Error, Equatable, Sendable, LocalizedError {
             "1sat.name sent this refund in a form this wallet can't add yet. The refund is on chain "
                 + "under your key."
         case .refusedAfterPayment(_, let reason):
-            (reason.errorDescription.map { $0 + " " } ?? "") + "Your payment is saved."
+            (reason.errorDescription.map { $0 + " " } ?? "")
+                + "Your payment was sent with the claim, and its record is kept."
         case .secondPaymentRefused:
             "1sat.name asked for a second payment for this claim. Nothing more was paid."
         case .mintNotForThisWallet:

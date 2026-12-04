@@ -304,11 +304,11 @@ final class NameMiningTests: XCTestCase {
         XCTAssertEqual(
             NameMiningError.refusedAfterPayment(transactionID: txid, reason: .paymentRefused(code: "ERR_PAYMENT_FAILED"))
                 .errorDescription,
-            "1sat.name didn't accept your payment. Your payment is saved."
+            "1sat.name didn't accept your payment. Your payment was sent with the claim, and its record is kept."
         )
         XCTAssertEqual(
             NameMiningError.refusedAfterPayment(transactionID: txid, reason: .nameClaimed).errorDescription,
-            "That name is already claimed. Your payment is saved."
+            "That name is already claimed. Your payment was sent with the claim, and its record is kept."
         )
     }
 
