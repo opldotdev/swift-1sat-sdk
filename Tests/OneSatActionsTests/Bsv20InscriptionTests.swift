@@ -33,13 +33,23 @@ final class Bsv20InscriptionTests: XCTestCase {
     }
 
     func test_bodiesThatAreNotBsv20TicksAreNotRead() throws {
-        // BSV-21: an `id`, no `tick`.
-        XCTAssertNil(Bsv20Inscription.read(lockingScript: try inscription(#"{"p":"bsv-20","op":"transfer","id":"\#(String(repeating: "a", count: 64))_0","amt":"5"}"#)))
-        // Another protocol, or not JSON.
-        XCTAssertNil(Bsv20Inscription.read(lockingScript: try inscription(#"{"p":"brc-20","op":"mint","tick":"ORDI","amt":"1"}"#)))
-        XCTAssertNil(Bsv20Inscription.read(lockingScript: try inscription("JNCO 888")))
+        let id = String(repeating: "a", count: 64) + "_0"
+        let refused = [
+            // BSV-21: an `id` takes precedence, even with a `tick` beside it.
+            #"{"p":"bsv-20","op":"transfer","id":"\#(id)","amt":"5"}"#,
+            #"{"p":"bsv-20","op":"transfer","id":"\#(id)","tick":"JNCO","amt":"5"}"#,
+            // An op outside `BSV20.Operation`.
+            #"{"p":"bsv-20","op":"airdrop","tick":"JNCO","amt":"5"}"#,
+            // Another protocol, or not JSON.
+            #"{"p":"brc-20","op":"mint","tick":"ORDI","amt":"1"}"#,
+            "JNCO 888",
+        ]
+        for body in refused {
+            XCTAssertNil(Bsv20Inscription.read(lockingScript: try inscription(body)), body)
+        }
         // The right body under another content type.
-        XCTAssertNil(Bsv20Inscription.read(lockingScript: try inscription(#"{"p":"bsv-20","op":"mint","tick":"JNCO","amt":"888"}"#, type: "application/json")))
+        let json = try inscription(#"{"p":"bsv-20","op":"mint","tick":"JNCO","amt":"888"}"#, type: "application/json")
+        XCTAssertNil(Bsv20Inscription.read(lockingScript: json))
         // A bare P2PKH.
         XCTAssertNil(Bsv20Inscription.read(lockingScript: try bytes("76a914097c9565c23b957b9172e0f6c4c4a667f488589888ac")))
     }
@@ -48,23 +58,44 @@ final class Bsv20InscriptionTests: XCTestCase {
         func label(_ body: String) throws -> String? {
             Bsv20Inscription.read(lockingScript: try inscription(body))?.label
         }
-        XCTAssertEqual(try label(#"{"p":"bsv-20","op":"deploy","tick":"JNCO","max":"1111111","lim":"888"}"#), "JNCO deploy")
-        XCTAssertEqual(try label(#"{"p":"bsv-20","op":"mint","tick":"N","amt":1000}"#), "N mint 1000")
-        XCTAssertEqual(try label(#"{"p":"bsv-20","op":"mint","tick":"N","amt":"1.5"}"#), "N mint")
-        XCTAssertEqual(try label(#"{"p":"bsv-20","op":"mint","tick":"N","amt":1e300}"#), "N mint")
-        XCTAssertEqual(try label(#"{"p":"BSV-20","op":"MINT","tick":"N","amt":"99999999999999999999999"}"#), "N mint 99999999999999999999999")
+        let cases: [(body: String, label: String)] = [
+            // A deploy has no amount, even with an `amt` beside its `max`.
+            (#"{"p":"bsv-20","op":"deploy","tick":"JNCO","max":"1111111","lim":"888"}"#, "JNCO deploy"),
+            (#"{"p":"bsv-20","op":"deploy","tick":"JNCO","max":"1111111","amt":"5"}"#, "JNCO deploy"),
+            // Only a string of digits is an amount: a JSON number is never rounded into one.
+            (#"{"p":"bsv-20","op":"mint","tick":"N","amt":1000}"#, "N mint"),
+            (#"{"p":"bsv-20","op":"mint","tick":"N","amt":1.00000000000000001}"#, "N mint"),
+            (#"{"p":"bsv-20","op":"mint","tick":"N","amt":"1.5"}"#, "N mint"),
+            (#"{"p":"bsv-20","op":"mint","tick":"N"}"#, "N mint"),
+            (#"{"p":"bsv-20","op":"MINT","tick":"N","amt":"99999999999999999999999"}"#, "N mint 99999999999999999999999"),
+        ]
+        for item in cases {
+            XCTAssertEqual(try label(item.body), item.label, item.body)
+        }
     }
 
     private func bytes(_ hex: String) throws -> [UInt8] {
         try Hex.decode(hex, maximumDecodedByteCount: hex.utf8.count / 2)
     }
 
-    /// `OP_0 OP_IF "ord" OP_1 <type> OP_0 <body> OP_ENDIF`.
+    /// `OP_0 OP_IF "ord" OP_1 <type> OP_0 <body> OP_ENDIF`; a push up to 75 bytes is direct,
+    /// up to 255 takes OP_PUSHDATA1.
     private func inscription(_ body: String, type: String = "application/bsv-20") throws -> [UInt8] {
-        // A direct push up to 75 bytes, OP_PUSHDATA1 up to 255.
-        func push(_ data: [UInt8]) -> [UInt8] { (data.count < 76 ? [] : [0x4c]) + [UInt8(data.count)] + data }
         let content = Array(body.utf8)
         XCTAssertLessThan(content.count, 256)
-        return [0x00, 0x63] + push(Array("ord".utf8)) + [0x51] + push(Array(type.utf8)) + [0x00] + push(content) + [0x68]
+        var script: [UInt8] = [0x00, 0x63]
+        append(Array("ord".utf8), to: &script)
+        script.append(0x51)
+        append(Array(type.utf8), to: &script)
+        script.append(0x00)
+        append(content, to: &script)
+        script.append(0x68)
+        return script
+    }
+
+    private func append(_ data: [UInt8], to script: inout [UInt8]) {
+        if data.count >= 76 { script.append(0x4c) }
+        script.append(UInt8(data.count))
+        script.append(contentsOf: data)
     }
 }

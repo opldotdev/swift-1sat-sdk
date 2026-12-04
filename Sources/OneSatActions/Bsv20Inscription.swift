@@ -2,7 +2,6 @@ import BSVScript
 import Foundation
 import OneSatSweep
 import OneSatTemplates
-import ToolboxCore
 
 /// What a tick-based BSV-20 inscription says, read from its own bytes.
 ///
@@ -15,11 +14,12 @@ import ToolboxCore
 /// a transfer was backed by a balance, takes a BSV-20 indexer, and nothing here asks one. A sweep
 /// still holds such an output back (``LegacySweepRunner/LeftoverReason/unreadableTokenAmount``).
 public struct Bsv20Inscription: Equatable, Sendable {
-    /// `deploy`, `mint` or `transfer`, as written (lowercased).
+    /// `deploy`, `mint`, `transfer` or `burn` (`BSV20.Operation`).
     public let op: String
     public let tick: String
-    /// The `amt` field as written: digits only. Nil for a deploy, or when it is missing or not a
-    /// whole number. Display decimals are the deploy's, which the body of a mint does not carry.
+    /// The `amt` field as written, when it is a string of digits. Nil for a deploy, and when the
+    /// amount is missing, a JSON number, or anything but digits: nothing is rounded or invented.
+    /// Display decimals are the deploy's, which the body of a mint does not carry.
     public let amount: String?
 
     public init(op: String, tick: String, amount: String?) {
@@ -38,28 +38,19 @@ public struct Bsv20Inscription: Equatable, Sendable {
         read(lockingScript: output.lockingScript)
     }
 
+    /// A tick-based BSV-20 inscription as `BSV20.identify` defines one: a BSV-21 body (an
+    /// `id`) or an unknown `op` is not one. Its amount is not needed to name it.
     /// The script has already been read from its transaction, so its own length is the bound.
-    /// A 1Sat inscription of type `application/bsv-20` whose JSON body has `"p":"bsv-20"`, an
-    /// `op` and a `tick`. A BSV-21 body (an `id`, no `tick`) is not one.
     public static func read(lockingScript bytes: [UInt8]) -> Bsv20Inscription? {
         guard let script = try? Script(bytes: bytes, maximumByteCount: bytes.count),
               let inscription = Inscription.decode(script),
-              inscription.contentType.lowercased() == "application/bsv-20",
-              let body = try? JSONDecoder().decode(JSONValue.self, from: Data(inscription.content)),
-              body["p"]?.stringValue?.lowercased() == "bsv-20",
-              let op = body["op"]?.stringValue?.lowercased(), !op.isEmpty,
-              let tick = body["tick"]?.stringValue, !tick.isEmpty
+              let token = BSV20.identify(inscription)
         else { return nil }
-        return Bsv20Inscription(op: op, tick: tick, amount: wholeNumber(body["amt"]))
+        let amount = token.operation == .deploy ? nil : token.amount.flatMap(digits)
+        return Bsv20Inscription(op: token.operation.rawValue, tick: token.tick, amount: amount)
     }
 
-    /// Digits as written, or a JSON number that is a whole number below 2^53 (where a `Double`
-    /// still holds it exactly).
-    private static func wholeNumber(_ value: JSONValue?) -> String? {
-        if let text = value?.stringValue {
-            return !text.isEmpty && text.utf8.allSatisfy({ (48...57).contains($0) }) ? text : nil
-        }
-        guard let double = value?.doubleValue, double.isFinite, double >= 0, double == double.rounded(), double <= 9_007_199_254_740_991 else { return nil }
-        return String(UInt64(double))
+    private static func digits(_ text: String) -> String? {
+        !text.isEmpty && text.utf8.allSatisfy({ (48...57).contains($0) }) ? text : nil
     }
 }

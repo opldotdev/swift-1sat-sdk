@@ -118,15 +118,22 @@ final class OneSatClientTests: XCTestCase {
 
     /// An inscription made in an earlier transaction and moved here has an `origin:` event and
     /// `type:` events but no `insc` event or data (rows from 1sAKwr8y…). It is an ordinal, typed
-    /// by its full `type:` event; a BSV-20 inscription beside it stays out of the ordinals.
+    /// by its full `type:` event. A BSV-20 inscription beside it stays out of the ordinals, and so
+    /// does a plain 1-sat output whose origin is its own outpoint.
     func test_ordinalsIncludeAMovedInscriptionWithOnlyAnOrigin() async throws {
         let moved = String(repeating: "7", count: 64)
         let origin = String(repeating: "2", count: 64)
         let tokenTxid = String(repeating: "4", count: 64)
+        // A plain 1-sat P2PKH output split from a larger input: its origin is itself.
+        let split = String(repeating: "9", count: 64)
         let body = """
         event: txo
         data: {"outpoint":"\(moved).0","score":1,"satoshis":1,"events":["txid:\(moved)","type:image","type:image/webp","name:Bitcoin Puppets #5983","p2pkh:\(address)","origin:\(origin).0","own:\(address)"]}
         id: 1
+
+        event: txo
+        data: {"outpoint":"\(split).0","score":3,"satoshis":1,"events":["txid:\(split)","p2pkh:\(address)","origin:\(split).0","own:\(address)"]}
+        id: 3
 
         event: txo
         data: {"outpoint":"\(tokenTxid).0","score":2,"satoshis":1,"events":["txid:\(tokenTxid)","insc","type:application","type:application/bsv-20","origin:\(tokenTxid).0","own:\(address)"],"data":{"insc":{"file":{"hash":"AA==","size":52,"type":"application/bsv-20"}}}}
@@ -403,6 +410,18 @@ final class OneSatClientTests: XCTestCase {
         body += "event: done\ndata: {}\n\n"
         let client = OneSatClient(http: StubHTTP(status: 200, body: Array(body.utf8)))
         return try await client.tokenInventory(forAddress: address)
+    }
+
+    /// Only an output listed by its content type alone is `untracked`; one whose tick the listing
+    /// gives but whose amount is missing (a deploy with `max` and no `amt`) is unreadable only.
+    func test_onlyAContentTypeOnlyListingIsUntracked() async throws {
+        let inventory = try await bsv20Inventory([
+            (#""insc","type:application","type:application/bsv-20""#, #"{"insc":{"file":{"hash":"AA==","size":52,"type":"application/bsv-20"}}}"#),
+            (#""insc","type:application/bsv-20""#, #"{"insc":{"file":{"hash":"AA==","size":60,"type":"application/bsv-20"},"json":{"p":"bsv-20","op":"deploy","tick":"JNCO","max":"1111111","lim":"888"}}}"#),
+            (#""insc","type:application/bsv-20","tick:JNCO""#, #"{}"#),
+        ])
+        XCTAssertEqual(inventory.unreadable.map(\.vout), [0, 1, 2])
+        XCTAssertEqual(inventory.untracked.map(\.vout), [0])
     }
 
     /// `parseBsv20Token`: tick, amount and decimals from the events alone name the row.

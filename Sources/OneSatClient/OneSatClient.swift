@@ -56,7 +56,8 @@ public struct OneSatClient: Sendable {
         let inventory = try Self.tokenInventory(from: outputs)
         return TokenInventory(
             balances: inventory.balances, unreadable: inventory.unreadable, outputs: Self.tokenOutputs(from: outputs),
-            listed: Set(outputs.map { OutputRef(txid: $0.txid, vout: $0.vout) }), retired: retired
+            listed: Set(outputs.map { OutputRef(txid: $0.txid, vout: $0.vout) }), retired: retired,
+            untracked: inventory.untracked
         )
     }
 
@@ -64,6 +65,7 @@ public struct OneSatClient: Sendable {
         var balances: [String: TokenAccumulator] = [:]
         var tokenOrder: [String] = []
         var unreadable: [OutputRef] = []
+        var untracked: [OutputRef] = []
 
         for output in outputs {
             // A plain JSON inscription whose `id` is not an outpoint is no token (`scan.ts`
@@ -84,6 +86,9 @@ public struct OneSatClient: Sendable {
                     category: OneSatClientHTTP.category
                 )
                 unreadable.append(OutputRef(txid: output.txid, vout: output.vout))
+                if output.isListedByContentTypeOnly {
+                    untracked.append(OutputRef(txid: output.txid, vout: output.vout))
+                }
                 continue
             }
 
@@ -125,7 +130,7 @@ public struct OneSatClient: Sendable {
                 kind: balance.kind
             )
         }
-        return TokenInventory(balances: rows, unreadable: unreadable)
+        return TokenInventory(balances: rows, unreadable: unreadable, untracked: untracked)
     }
 
     /// One token UTXO at a time so a sweep can rebuild a transfer.
@@ -372,16 +377,22 @@ public struct TokenInventory: Equatable, Sendable {
     /// Outputs of a retired token (MNEE). They are in none of the above; a wallet neither shows
     /// nor moves them.
     public let retired: Set<OutputRef>
+    /// The `unreadable` outputs the indexer lists by their `application/bsv-20` content type
+    /// alone: no tick, id or amount anywhere in the listing, because the token index doesn't track
+    /// them (BSV-20 tick inscriptions). An unreadable output with a tick or id but no usable
+    /// amount is not here. For display only; a sweep treats both alike.
+    public let untracked: [OutputRef]
 
     public init(
         balances: [TokenBalance], unreadable: [OutputRef], outputs: [TokenOutput] = [], listed: Set<OutputRef> = [],
-        retired: Set<OutputRef> = []
+        retired: Set<OutputRef> = [], untracked: [OutputRef] = []
     ) {
         self.balances = balances
         self.unreadable = unreadable
         self.outputs = outputs
         self.listed = listed
         self.retired = retired
+        self.untracked = untracked
     }
 }
 
@@ -511,11 +522,28 @@ private struct IndexedOutput: Sendable {
         return nil
     }
 
-    /// An `origin:` event marks an inscription that was made in an earlier transaction and moved
-    /// here: the owner listing gives it no `insc` event or data, but it is still an ordinal
-    /// (`ScannedOutput.kind` reads the same tag).
+    /// An `origin:` event naming another outpoint marks an inscription that was made in an
+    /// earlier transaction and moved here: the owner listing gives it no `insc` event or data,
+    /// but it is still an ordinal. An origin equal to this output's own outpoint is not: the
+    /// indexer also gives one to a plain 1-sat output split from a larger input.
+    /// A token output only by its content type: the listing has no BSV-21 or BSV-20 data, no
+    /// inscription JSON, and no `bsv21:`, `tick:`, `amt:` or `dec:` event.
+    var isListedByContentTypeOnly: Bool {
+        isTokenInscription && !hasBsv21Event && data["bsv21"] == nil && data["bsv20"] == nil && inscriptionJSON == nil
+            && !events.contains(where: { $0.hasPrefix("tick:") || $0.hasPrefix("amt:") || $0.hasPrefix("dec:") })
+    }
+
     var isInscribed: Bool {
-        events.contains(where: { $0 == "insc" || $0.hasPrefix("ord") || $0.hasPrefix("origin:") })
+        events.contains(where: { $0 == "insc" || $0.hasPrefix("ord") }) || hasMovedOrigin
+    }
+
+    private var hasMovedOrigin: Bool {
+        let own = ["\(txid.lowercased()).\(vout)", "\(txid.lowercased())_\(vout)"]
+        return events.contains { event in
+            guard event.hasPrefix("origin:") else { return false }
+            let origin = String(event.dropFirst("origin:".count))
+            return Self.isValidOutpoint(origin) && !own.contains(origin.lowercased())
+        }
     }
 
     var isLocked: Bool {
