@@ -299,6 +299,19 @@ final class NameMiningTests: XCTestCase {
         }
     }
 
+    func test_aRefusalAfterPaymentSaysWhatHappenedOnce() {
+        let txid = String(repeating: "ab", count: 32)
+        XCTAssertEqual(
+            NameMiningError.refusedAfterPayment(transactionID: txid, reason: .paymentRefused(code: "ERR_PAYMENT_FAILED"))
+                .errorDescription,
+            "1sat.name didn't accept your payment. Your payment was sent with the claim, and its record is kept."
+        )
+        XCTAssertEqual(
+            NameMiningError.refusedAfterPayment(transactionID: txid, reason: .nameClaimed).errorDescription,
+            "That name is already claimed. Your payment was sent with the claim, and its record is kept."
+        )
+    }
+
     func test_aClaimedNameIsRefusedBeforeAnyPayment() async throws {
         let (client, peer, payer) = try client([Reply(status: 409, body: #"{"error":"name already claimed"}"#)])
         do {
