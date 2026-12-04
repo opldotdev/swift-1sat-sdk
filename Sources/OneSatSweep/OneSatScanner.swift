@@ -151,14 +151,14 @@ public struct OneSatScanner: AssetScanner {
                 )
                 throw AssetScannerError.unreadableResponse
             }
-            let transaction = try Transaction(bytes: body, limits: Sweep.sourceLimits)
-            guard try transaction.transactionID(limits: Sweep.sourceLimits).displayHex == txid else {
+            if let reason = Self.sourceProblem(body, txid: txid) {
                 OneSatLog.error(
-                    "OneSatScanner.scan: the 1Sat indexer's source transaction for \(txid) hashes to another txid",
+                    "OneSatScanner.scan: the source transaction for \(txid) (\(body.count) bytes) was refused: \(reason)",
                     category: "OneSatSweep"
                 )
-                throw AssetScannerError.unreadableResponse
+                throw AssetScannerError.sourceUnreadable(txid: txid, byteCount: body.count, reason: reason)
             }
+            let transaction = try Transaction(bytes: body, limits: Sweep.sourceLimits)
             transactions[txid] = transaction
             // `scan.ts` `detectRunTransactions`: any output of the source starting with the
             // RUN prefix holds back its funding outputs. A failed fetch already throws above;
@@ -226,13 +226,47 @@ public struct OneSatScanner: AssetScanner {
     /// `GET {base}/1sat/beef/{txid}/tx`, as `BeefClient.getRawTx` in `@1sat/client` reads it.
     private func sourceTransaction(_ txid: String) async throws -> (String, [UInt8]) {
         let sourceURL = baseURL.appendingPathComponent("1sat/beef/\(txid)/tx")
-        let (status, body) = try await sourceHTTP.get(sourceURL)
+        var (status, body) = try await sourceHTTP.get(sourceURL)
         guard (200..<300).contains(status) else {
             throw AssetScannerError.http(
                 "OneSatScanner.scan source transaction", url: sourceURL, status: status, body: body
             )
         }
+        // A body that is not the transaction it was asked for (cut short on the way, or not the
+        // bytes of that txid) is read once more before it is refused: a large source crossing a
+        // weak connection is the likeliest to arrive damaged, and the check is a hash.
+        if let first = Self.sourceProblem(body, txid: txid) {
+            OneSatLog.error(
+                "OneSatScanner.scan: the source transaction for \(txid) (\(body.count) bytes) was refused (\(first)); reading it once more",
+                category: "OneSatSweep"
+            )
+            (status, body) = try await sourceHTTP.get(sourceURL)
+            guard (200..<300).contains(status) else {
+                throw AssetScannerError.http(
+                    "OneSatScanner.scan source transaction", url: sourceURL, status: status, body: body
+                )
+            }
+        }
         return (txid, body)
+    }
+
+    /// Why `body` is not the raw transaction `txid`, or nil when it is. The text names the part of
+    /// the transaction that failed to read and where, so a failure on a device can be traced.
+    static func sourceProblem(_ body: [UInt8], txid: String) -> String? {
+        let transaction: Transaction
+        do {
+            transaction = try Transaction(bytes: body, limits: Sweep.sourceLimits)
+        } catch {
+            return String(String(reflecting: error).prefix(400))
+        }
+        do {
+            guard try transaction.transactionID(limits: Sweep.sourceLimits).displayHex == txid else {
+                return "its bytes hash to another transaction id"
+            }
+        } catch {
+            return String(String(reflecting: error).prefix(400))
+        }
+        return nil
     }
 
     /// Parses the SSE stream into outputs.
@@ -336,6 +370,9 @@ public struct OneSatScanner: AssetScanner {
 public enum AssetScannerError: LocalizedError, Equatable, Sendable, CustomDebugStringConvertible {
     case unreadableResponse
     case scanLimitReached(limit: Int)
+    /// A source transaction the indexer sent that is not the transaction asked for: which one, how
+    /// many bytes arrived, and the reader's reason (the part and offset it failed at).
+    case sourceUnreadable(txid: String, byteCount: Int, reason: String)
     /// `detail` carries the host, path, server reason and body; it does not take part in `==`.
     case httpFailure(statusCode: Int, detail: OneSatHTTPFailure? = nil)
 
@@ -345,6 +382,8 @@ public enum AssetScannerError: LocalizedError, Equatable, Sendable, CustomDebugS
             "Asset discovery reached its \(limit)-output limit; the scan is incomplete. Retain the source keys and retry with a larger limit."
         case .unreadableResponse:
             "Asset discovery returned an incomplete or unreadable response."
+        case .sourceUnreadable(let txid, let byteCount, let reason):
+            "Transaction \(txid) (\(byteCount) bytes received) could not be read: \(reason)"
         case .httpFailure(_, let detail?):
             "Asset discovery failed. \(detail.userMessage)"
         case .httpFailure(let status, nil):
@@ -360,6 +399,8 @@ public enum AssetScannerError: LocalizedError, Equatable, Sendable, CustomDebugS
             "AssetScannerError.scanLimitReached(limit: \(limit))"
         case .unreadableResponse:
             "AssetScannerError.unreadableResponse"
+        case .sourceUnreadable(let txid, let byteCount, let reason):
+            "AssetScannerError.sourceUnreadable(\(txid), \(byteCount) bytes, \(reason))"
         }
     }
 
@@ -367,6 +408,7 @@ public enum AssetScannerError: LocalizedError, Equatable, Sendable, CustomDebugS
         switch (lhs, rhs) {
         case (.unreadableResponse, .unreadableResponse): true
         case (.scanLimitReached(let a), .scanLimitReached(let b)): a == b
+        case (.sourceUnreadable(let a, let b, let c), .sourceUnreadable(let d, let e, let f)): a == d && b == e && c == f
         case (.httpFailure(let a, _), .httpFailure(let b, _)): a == b
         default: false
         }
