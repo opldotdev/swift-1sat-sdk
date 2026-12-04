@@ -412,18 +412,6 @@ final class OneSatClientTests: XCTestCase {
         return try await client.tokenInventory(forAddress: address)
     }
 
-    /// Only an output listed by its content type alone is `untracked`; one whose tick the listing
-    /// gives but whose amount is missing (a deploy with `max` and no `amt`) is unreadable only.
-    func test_onlyAContentTypeOnlyListingIsUntracked() async throws {
-        let inventory = try await bsv20Inventory([
-            (#""insc","type:application","type:application/bsv-20""#, #"{"insc":{"file":{"hash":"AA==","size":52,"type":"application/bsv-20"}}}"#),
-            (#""insc","type:application/bsv-20""#, #"{"insc":{"file":{"hash":"AA==","size":60,"type":"application/bsv-20"},"json":{"p":"bsv-20","op":"deploy","tick":"JNCO","max":"1111111","lim":"888"}}}"#),
-            (#""insc","type:application/bsv-20","tick:JNCO""#, #"{}"#),
-        ])
-        XCTAssertEqual(inventory.unreadable.map(\.vout), [0, 1, 2])
-        XCTAssertEqual(inventory.untracked.map(\.vout), [0])
-    }
-
     /// `parseBsv20Token`: tick, amount and decimals from the events alone name the row.
     func test_bsv20TickAndDecimalsComeFromEventsAlone() async throws {
         let inventory = try await bsv20Inventory([

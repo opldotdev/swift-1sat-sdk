@@ -54,3 +54,76 @@ public struct Bsv20Inscription: Equatable, Sendable {
         !text.isEmpty && text.utf8.allSatisfy({ (48...57).contains($0) }) ? text : nil
     }
 }
+
+extension ScannedOutput {
+    /// The tick-based BSV-20 inscription this output's locking script holds, read from its bytes
+    /// (``Bsv20Inscription/read(_:)``); nil when it holds none this wallet can read.
+    public var bsv20Inscription: Bsv20Inscription? { Bsv20Inscription.read(self) }
+}
+
+/// One output holding a BSV-20 inscription, for a wallet to show by tick, amount, op and outpoint.
+public struct Bsv20HeldInscription: Equatable, Sendable {
+    public let outpoint: OutputRef
+    public let inscription: Bsv20Inscription
+
+    public init(outpoint: OutputRef, inscription: Bsv20Inscription) {
+        self.outpoint = outpoint
+        self.inscription = inscription
+    }
+
+    /// Each output of `scanned` whose bytes hold a BSV-20 inscription, in scan order. With
+    /// `only`, just those outpoints (e.g. `TokenInventory.unreadable`, the token outputs the
+    /// indexer gave no usable amount for).
+    public static func held(in scanned: [ScannedOutput], only: Set<OutputRef>? = nil) -> [Bsv20HeldInscription] {
+        scanned.compactMap { output in
+            let ref = OutputRef(txid: output.txid, vout: output.vout)
+            if let only, !only.contains(ref) { return nil }
+            return output.bsv20Inscription.map { Bsv20HeldInscription(outpoint: ref, inscription: $0) }
+        }
+    }
+}
+
+/// The BSV-20 inscriptions of one tick, with the sum of their amounts as inscribed.
+///
+/// The total adds what the inscriptions say; it is not a balance. Nothing here checks that a
+/// mint was within the tick's supply or that a transfer was backed, and the amounts are in the
+/// tick's base units as written (its decimals are in its deploy, which is not read here).
+public struct Bsv20TickGroup: Equatable, Sendable {
+    public let tick: String
+    /// In the order given.
+    public let outputs: [Bsv20HeldInscription]
+
+    public init(tick: String, outputs: [Bsv20HeldInscription]) {
+        self.tick = tick
+        self.outputs = outputs
+    }
+
+    public var mints: Int { outputs.filter { $0.inscription.op == BSV20.Operation.mint.rawValue }.count }
+    public var transfers: Int { outputs.filter { $0.inscription.op == BSV20.Operation.transfer.rawValue }.count }
+
+    /// The mint and transfer amounts added up, or nil when one of them has no amount or the sum
+    /// passes `UInt64.max`. Deploys and burns are not added.
+    public var inscribedTotal: UInt64? {
+        var total: UInt64 = 0
+        for output in outputs {
+            let op = output.inscription.op
+            guard op == BSV20.Operation.mint.rawValue || op == BSV20.Operation.transfer.rawValue else { continue }
+            guard let text = output.inscription.amount, let amount = UInt64(text) else { return nil }
+            let (sum, overflow) = total.addingReportingOverflow(amount)
+            if overflow { return nil }
+            total = sum
+        }
+        return total
+    }
+
+    /// `held` grouped by tick, ticks in first-seen order.
+    public static func groups(_ held: [Bsv20HeldInscription]) -> [Bsv20TickGroup] {
+        var order: [String] = []
+        var byTick: [String: [Bsv20HeldInscription]] = [:]
+        for item in held {
+            if byTick[item.inscription.tick] == nil { order.append(item.inscription.tick) }
+            byTick[item.inscription.tick, default: []].append(item)
+        }
+        return order.map { Bsv20TickGroup(tick: $0, outputs: byTick[$0] ?? []) }
+    }
+}

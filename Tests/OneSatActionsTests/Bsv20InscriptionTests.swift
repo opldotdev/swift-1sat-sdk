@@ -74,6 +74,44 @@ final class Bsv20InscriptionTests: XCTestCase {
         }
     }
 
+    /// What a wallet shows for the BSV-20 inscriptions at an address: each output by tick, with
+    /// mint and transfer counts and the inscribed total.
+    func test_heldInscriptionsGroupByTickWithInscribedTotals() throws {
+        func output(_ txid: Character, _ vout: UInt32, _ script: [UInt8]) -> ScannedOutput {
+            ScannedOutput(txid: String(repeating: txid, count: 64), vout: vout, satoshis: 1, lockingScript: script, events: [])
+        }
+        let scanned = [
+            output("1", 0, try bytes(jncoMint)),
+            output("2", 0, try bytes(bananaMint)),
+            output("3", 1, try bytes(jncoTransfer)),
+            output("4", 0, try bytes(jncoMint)),
+            // Not an inscription, and an inscription that isn't asked for.
+            output("5", 0, try bytes("76a914097c9565c23b957b9172e0f6c4c4a667f488589888ac")),
+            output("6", 0, try bytes(jncoMint)),
+        ]
+        XCTAssertEqual(scanned[0].bsv20Inscription?.label, "JNCO mint 888")
+        XCTAssertNil(scanned[4].bsv20Inscription)
+
+        let asked = Set(scanned.prefix(5).map { OutputRef(txid: $0.txid, vout: $0.vout) })
+        let held = Bsv20HeldInscription.held(in: scanned, only: asked)
+        XCTAssertEqual(held.map(\.outpoint.vout), [0, 0, 1, 0])
+        XCTAssertEqual(held.map(\.outpoint.txid.first), ["1", "2", "3", "4"])
+
+        let groups = Bsv20TickGroup.groups(held)
+        XCTAssertEqual(groups.map(\.tick), ["JNCO", "\u{1F34C}"])
+        XCTAssertEqual(groups[0].mints, 2)
+        XCTAssertEqual(groups[0].transfers, 1)
+        XCTAssertEqual(groups[0].inscribedTotal, 888 + 888 + 328)
+        XCTAssertEqual(groups[1].inscribedTotal, 100)
+
+        // A mint with no amount leaves the total unknown rather than short.
+        let noAmount = Bsv20HeldInscription(
+            outpoint: OutputRef(txid: String(repeating: "7", count: 64), vout: 0),
+            inscription: Bsv20Inscription(op: "mint", tick: "JNCO", amount: nil)
+        )
+        XCTAssertNil(Bsv20TickGroup(tick: "JNCO", outputs: held.prefix(1) + [noAmount]).inscribedTotal)
+    }
+
     private func bytes(_ hex: String) throws -> [UInt8] {
         try Hex.decode(hex, maximumDecodedByteCount: hex.utf8.count / 2)
     }
