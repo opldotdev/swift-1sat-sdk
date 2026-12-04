@@ -116,6 +116,37 @@ final class OneSatClientTests: XCTestCase {
         )
     }
 
+    /// An inscription made in an earlier transaction and moved here has an `origin:` event and
+    /// `type:` events but no `insc` event or data (rows from 1sAKwr8y…). It is an ordinal, typed
+    /// by its full `type:` event; a BSV-20 inscription beside it stays out of the ordinals.
+    func test_ordinalsIncludeAMovedInscriptionWithOnlyAnOrigin() async throws {
+        let moved = String(repeating: "7", count: 64)
+        let origin = String(repeating: "2", count: 64)
+        let tokenTxid = String(repeating: "4", count: 64)
+        let body = """
+        event: txo
+        data: {"outpoint":"\(moved).0","score":1,"satoshis":1,"events":["txid:\(moved)","type:image","type:image/webp","name:Bitcoin Puppets #5983","p2pkh:\(address)","origin:\(origin).0","own:\(address)"]}
+        id: 1
+
+        event: txo
+        data: {"outpoint":"\(tokenTxid).0","score":2,"satoshis":1,"events":["txid:\(tokenTxid)","insc","type:application","type:application/bsv-20","origin:\(tokenTxid).0","own:\(address)"],"data":{"insc":{"file":{"hash":"AA==","size":52,"type":"application/bsv-20"}}}}
+        id: 2
+
+        event: done
+        data: {}
+
+
+        """
+        let client = OneSatClient(http: StubHTTP(status: 200, body: Array(body.utf8)))
+
+        let ordinals = try await client.ordinals(forAddress: address)
+
+        XCTAssertEqual(ordinals, [OrdinalOutput(txid: moved, vout: 0, satoshis: 1, contentType: "image/webp")])
+        // The token read is unchanged: the BSV-20 inscription is still a token output.
+        let inventory = try await client.tokenInventory(forAddress: address)
+        XCTAssertEqual(inventory.unreadable, [OutputRef(txid: tokenTxid, vout: 0)])
+    }
+
     func test_tokenOutputsKeepsEachUTXOAndItsProtocol() async throws {
         let client = OneSatClient(http: StubHTTP(status: 200, body: Array(sse.utf8)))
 

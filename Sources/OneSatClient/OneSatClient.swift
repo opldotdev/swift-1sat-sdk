@@ -511,16 +511,22 @@ private struct IndexedOutput: Sendable {
         return nil
     }
 
+    /// An `origin:` event marks an inscription that was made in an earlier transaction and moved
+    /// here: the owner listing gives it no `insc` event or data, but it is still an ordinal
+    /// (`ScannedOutput.kind` reads the same tag).
     var isInscribed: Bool {
-        events.contains(where: { $0 == "insc" || $0.hasPrefix("ord") })
+        events.contains(where: { $0 == "insc" || $0.hasPrefix("ord") || $0.hasPrefix("origin:") })
     }
 
     var isLocked: Bool {
         events.contains(where: { $0 == "lock" || $0.hasPrefix("lock:") })
     }
 
+    /// The inscription data's file type, else the full `type:` event (`type:image/webp`, not the
+    /// bare `type:image`) that a moved inscription carries without inscription data.
     var inscriptionContentType: String? {
         nonempty(data["insc"]?["file"]?["type"]?.stringValue)
+            ?? events.last(where: { $0.hasPrefix("type:") && $0.contains("/") }).map { String($0.dropFirst("type:".count)) }
     }
 
     var inscriptionJSON: JSONValue? {
