@@ -542,7 +542,7 @@ public enum LegacySweepRunner {
                 } catch let interrupted as Interrupted {
                     throw interrupted
                 } catch {
-                    if isStop(error) { throw interruption(error) }
+                    if isStop(error) { throw interruption(Task.isCancelled ? CancellationError() : error) }
                     fail(.bsv, label: label, error: error, outpoints: refs, in: &report)
                     for later in batches[(index + 1)...] {
                         report.leftovers += later.map {
@@ -574,7 +574,7 @@ public enum LegacySweepRunner {
                 } catch let interrupted as Interrupted {
                     throw interrupted
                 } catch {
-                    if isStop(error) { throw interruption(error) }
+                    if isStop(error) { throw interruption(Task.isCancelled ? CancellationError() : error) }
                     fail(sweepClass, label: label, error: error, outpoints: refs, in: &report)
                     for later in batches[(index + 1)...] {
                         report.leftovers += later.map {
@@ -603,7 +603,7 @@ public enum LegacySweepRunner {
                 } catch let interrupted as Interrupted {
                     throw interrupted
                 } catch {
-                    if isStop(error) { throw interruption(error) }
+                    if isStop(error) { throw interruption(Task.isCancelled ? CancellationError() : error) }
                     fail(.bsv20, label: "BSV-20 \(group.tokenID)", error: error, outpoints: refs, in: &report)
                 }
             }
@@ -635,7 +635,7 @@ public enum LegacySweepRunner {
                 } catch let interrupted as Interrupted {
                     throw interrupted
                 } catch {
-                    if isStop(error) { throw interruption(error) }
+                    if isStop(error) { throw interruption(Task.isCancelled ? CancellationError() : error) }
                     fail(.bsv21, label: "BSV-21 \(name)", error: error, outpoints: refs, in: &report)
                 }
             }
