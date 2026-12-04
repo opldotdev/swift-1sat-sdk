@@ -282,6 +282,75 @@ final class LegacySweepRunnerTests: XCTestCase {
         }
     }
 
+    /// Cancelling after a batch went out must not start the next one.
+    func test_cancellingBetweenBatchesNeverBroadcastsTheNext() async throws {
+        let recorder = Recorder()
+        let input = try keyInput((0..<60).map { out(UInt32($0), sats: 500) })
+        var steps = steps(recorder)
+        steps.fundBsv = { inputs, _ in
+            let n = await recorder.record("bsv", inputs.map(\.outpoint))
+            withUnsafeCurrentTask { $0?.cancel() }
+            return ActionResult(txid: "bsv-\(n)")
+        }
+        let final = steps
+        do {
+            _ = try await Task { try await LegacySweepRunner.run(input, steps: final) }.value
+            XCTFail("a cancelled run must stop")
+        } catch let interrupted as LegacySweepRunner.Interrupted {
+            let calls = await recorder.calls
+            XCTAssertEqual(calls.filter { $0.step == "bsv" }.count, 1, "no second broadcast after the cancel")
+            XCTAssertEqual(interrupted.report.bsvTxids, ["bsv-1"])
+            XCTAssertEqual(interrupted.report.sweptOutpoints.count, 25)
+            XCTAssertEqual(interrupted.report.leftovers.filter { $0.reason == .notAttempted }.count, 35)
+            XCTAssertTrue(interrupted.underlying is CancellationError)
+        }
+    }
+
+    /// A cancel that races a broadcast: the action returns its txid with an error. The txid is
+    /// kept and the batch's inputs are unconfirmed, not "not attempted".
+    func test_aCancelRacingABroadcastKeepsTheTxidAndMarksInputsUnconfirmed() async throws {
+        let recorder = Recorder()
+        let input = try keyInput((0..<30).map { out(UInt32($0), sats: 500) })
+        var steps = steps(recorder)
+        steps.fundBsv = { inputs, _ in
+            let n = await recorder.record("bsv", inputs.map(\.outpoint))
+            withUnsafeCurrentTask { $0?.cancel() }
+            return ActionResult(txid: "bsv-\(n)", error: "cancelled while sending")
+        }
+        let final = steps
+        do {
+            _ = try await Task { try await LegacySweepRunner.run(input, steps: final) }.value
+            XCTFail("a cancelled run must stop")
+        } catch let interrupted as LegacySweepRunner.Interrupted {
+            XCTAssertEqual(interrupted.report.bsvTxids, ["bsv-1"])
+            XCTAssertEqual(interrupted.report.leftovers.filter { $0.reason == .broadcastUnconfirmed }.count, 25)
+            XCTAssertEqual(interrupted.report.leftovers.filter { $0.reason == .notAttempted }.count, 5)
+            XCTAssertTrue(interrupted.report.sweptOutpoints.isEmpty)
+        }
+    }
+
+    /// 25 two-sat outputs then one large: at 20 sat/kB a batch of only the small ones cannot pay
+    /// its own fee, so they ride with the large one.
+    func test_tinyFundingOutputsRideWithALargeOneSoEveryBatchPaysItsFee() async throws {
+        let recorder = Recorder()
+        var outputs = (0..<25).map { out(UInt32($0), sats: 2) }
+        outputs.append(out(25, sats: 1_000_000))
+        let input = try keyInput(outputs)
+        var steps = steps(recorder)
+        steps.fundBsv = { inputs, _ in
+            let n = await recorder.record("bsv", inputs.map(\.outpoint))
+            let fee = (10 + 148 * UInt64(inputs.count) + 68) * 20 / 1000 + 1
+            let total = inputs.reduce(UInt64(0)) { $0 + $1.satoshis }
+            return total < fee ? ActionResult.failure("insufficient-funds") : ActionResult(txid: "bsv-\(n)")
+        }
+        let report = try await LegacySweepRunner.run(input, steps: steps)
+        let calls = await recorder.calls.filter { $0.step == "bsv" }
+        XCTAssertTrue(calls.allSatisfy { $0.count <= 25 })
+        XCTAssertTrue(calls[0].outpoints.contains { $0.hasSuffix(".25") }, "the first batch carries the large output")
+        XCTAssertEqual(report.sweptOutpoints.count, 25, "only a lone two-sat output cannot pay its way")
+        XCTAssertEqual(report.leftovers.count, 1)
+    }
+
     // MARK: - Interruption
 
     func test_aFailedCheckpointStopsTheRunWithTheReportSoFar() async throws {

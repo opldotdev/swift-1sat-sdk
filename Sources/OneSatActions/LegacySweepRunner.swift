@@ -497,7 +497,14 @@ public enum LegacySweepRunner {
             return Interrupted(report: partial, underlying: error)
         }
 
+        /// A cancelled task never starts the next batch (`sweeper.ts` checks its abort signal before
+        /// each one). What already went out stays in the report.
+        func stopIfCancelled() throws {
+            if Task.isCancelled { throw interruption(CancellationError()) }
+        }
+
         func checkpoint() throws {
+            try stopIfCancelled()
             do {
                 try steps.checkpoint()
             } catch {
@@ -512,16 +519,32 @@ public enum LegacySweepRunner {
             Task.isCancelled || error is CancellationError
         }
 
+        /// The stop for `error` raised by a step of `sweepClass` over `refs`. If the wallet action
+        /// broadcast a transaction and reported an error with its txid (cancellation raced the
+        /// broadcast), the txid is kept and those inputs are `broadcastUnconfirmed`, never
+        /// `notAttempted`: they may well be spent.
+        func stopped(_ error: any Error, _ sweepClass: SweepClass, _ refs: [OutputRef]) -> Interrupted {
+            if let step = error as? StepError, let txid = step.txid {
+                keep(txid, sweepClass, in: &report)
+                let accounted = Set(report.sweptOutpoints).union(report.leftovers.map(\.outpoint))
+                report.leftovers += refs.filter { !accounted.contains($0) }.map {
+                    Leftover(sweepClass: sweepClass, outpoint: $0, reason: .broadcastUnconfirmed)
+                }
+            }
+            return interruption(Task.isCancelled ? CancellationError() : error)
+        }
+
         // BSV (`sweepFundingStep` takes every funding output in one action, which the TS SDK can do
         // because its wallet is in the same process). Here each action is a request to remote
         // storage, with a proof graph read for every source transaction, so thousands of outputs
         // go in batches of `AssetSweep.batchSize`, as ordinals do: each step is quick, shows its
         // place, is recorded when it goes out, and a failed batch stops the class.
         if !plan.funding.isEmpty {
-            let batches = AssetSweep.batches(plan.funding)
+            let batches = AssetSweep.fundingBatches(plan.funding)
             for (index, batch) in batches.enumerated() {
                 let label = batches.count == 1 ? "BSV" : "BSV batch \(index + 1)/\(batches.count)"
                 let refs = batch.map(ref)
+                try stopIfCancelled()
                 await steps.progress(Stage(sweepClass: .bsv, label: label, outputs: refs.count))
                 do {
                     let beef = try await steps.beef(batch.map(outpoint))
@@ -542,7 +565,7 @@ public enum LegacySweepRunner {
                 } catch let interrupted as Interrupted {
                     throw interrupted
                 } catch {
-                    if isStop(error) { throw interruption(Task.isCancelled ? CancellationError() : error) }
+                    if isStop(error) { throw stopped(error, .bsv, refs) }
                     fail(.bsv, label: label, error: error, outpoints: refs, in: &report)
                     for later in batches[(index + 1)...] {
                         report.leftovers += later.map {
@@ -562,6 +585,7 @@ public enum LegacySweepRunner {
             for (index, batch) in batches.enumerated() {
                 let label = batches.count == 1 ? name : "\(name) batch \(index + 1)/\(batches.count)"
                 let refs = batch.map(ref)
+                try stopIfCancelled()
                 await steps.progress(Stage(sweepClass: sweepClass, label: label, outputs: refs.count))
                 do {
                     let beef = try await steps.beef(batch.map(outpoint))
@@ -574,7 +598,7 @@ public enum LegacySweepRunner {
                 } catch let interrupted as Interrupted {
                     throw interrupted
                 } catch {
-                    if isStop(error) { throw interruption(Task.isCancelled ? CancellationError() : error) }
+                    if isStop(error) { throw stopped(error, sweepClass, refs) }
                     fail(sweepClass, label: label, error: error, outpoints: refs, in: &report)
                     for later in batches[(index + 1)...] {
                         report.leftovers += later.map {
@@ -590,6 +614,7 @@ public enum LegacySweepRunner {
         for group in plan.bsv20 {
             for batch in AssetSweep.listedBatches(group.outputs, events: { $0.output.events }) {
                 let refs = batch.map { ref($0.output) }
+                try stopIfCancelled()
                 await steps.progress(Stage(sweepClass: .bsv20, label: "BSV-20 \(group.tokenID)", outputs: refs.count))
                 do {
                     let beef = try await steps.beef(batch.map { outpoint($0.output) })
@@ -603,7 +628,7 @@ public enum LegacySweepRunner {
                 } catch let interrupted as Interrupted {
                     throw interrupted
                 } catch {
-                    if isStop(error) { throw interruption(Task.isCancelled ? CancellationError() : error) }
+                    if isStop(error) { throw stopped(error, .bsv20, refs) }
                     fail(.bsv20, label: "BSV-20 \(group.tokenID)", error: error, outpoints: refs, in: &report)
                 }
             }
@@ -615,6 +640,7 @@ public enum LegacySweepRunner {
             let name = group.symbol ?? String(group.tokenID.prefix(8))
             for batch in AssetSweep.listedBatches(group.outputs, events: { $0.output.events }) {
                 let refs = batch.map { ref($0.output) }
+                try stopIfCancelled()
                 await steps.progress(Stage(sweepClass: .bsv21, label: "BSV-21 \(name)", outputs: refs.count))
                 do {
                     let beef = try await steps.beef(batch.map { outpoint($0.output) })
@@ -635,7 +661,7 @@ public enum LegacySweepRunner {
                 } catch let interrupted as Interrupted {
                     throw interrupted
                 } catch {
-                    if isStop(error) { throw interruption(Task.isCancelled ? CancellationError() : error) }
+                    if isStop(error) { throw stopped(error, .bsv21, refs) }
                     fail(.bsv21, label: "BSV-21 \(name)", error: error, outpoints: refs, in: &report)
                 }
             }
