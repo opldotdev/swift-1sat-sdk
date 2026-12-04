@@ -453,6 +453,8 @@ private struct IndexedOutput: Sendable {
     }
 
     var tokenID: String? {
+        // A BSV-20 tick is grouped, swept and shown by the one name `bsv20Tick` reads.
+        if tokenKind == .bsv20, let tick = bsv20Tick { return tick }
         if let id = events.first(where: { $0.hasPrefix("bsv21:") }).map({
             String($0.dropFirst("bsv21:".count))
         }).flatMap({ $0.isEmpty ? nil : $0 }) {
@@ -487,12 +489,13 @@ private struct IndexedOutput: Sendable {
         data["insc"]?["json"]
     }
 
-    /// What an output's amount reads as, in the order `scan.ts` reads it: for a BSV-21 token the
-    /// data, the inscription JSON, then the `amt:` event (`parseBsv21Amount`); for a BSV-20 tick the
-    /// `amt:` event, the owner data, then the inscription JSON (`parseBsv20Token`). The first
-    /// source that reads as a whole number above 0 that fits a `UInt64` is the amount. An amount that
-    /// is written but cannot be held exactly (above `UInt64.max`, or a JSON number past 2^53 that has
-    /// already lost digits) is `tooLarge`, never 0.
+    /// What an output's amount reads as, the way `scan.ts` reads it: the first source that is
+    /// present is the amount, and it is then checked; a later source never stands in for one that
+    /// is present but not a whole number above 0. For a BSV-21 token the order is the data, the
+    /// inscription JSON, then the `amt:` event (`parseBsv21Amount`); for a BSV-20 tick the `amt:`
+    /// event, the owner data, then the inscription JSON (`parseBsv20Token`). An amount that is
+    /// written but cannot be held exactly (above `UInt64.max`, or a JSON number from 2^53 up, where
+    /// a `Double` no longer tells neighbouring integers apart) is `tooLarge`, never 0.
     var tokenAmountRead: TokenAmountRead {
         let event = events.first(where: { $0.hasPrefix("amt:") }).map { String($0.dropFirst("amt:".count)) }
         let candidates: [AmountSource]
@@ -507,15 +510,8 @@ private struct IndexedOutput: Sendable {
                 .json(inscriptionJSON?["amt"]),
             ]
         }
-        var tooLarge = false
-        for candidate in candidates {
-            switch candidate.read() {
-            case .value(let amount): return .value(amount)
-            case .tooLarge: tooLarge = true
-            case .none: continue
-            }
-        }
-        return tooLarge ? .tooLarge : .none
+        guard let source = candidates.first(where: \.isPresent) else { return .none }
+        return source.read()
     }
 
     var tokenAmount: UInt64? {
@@ -523,10 +519,19 @@ private struct IndexedOutput: Sendable {
         return nil
     }
 
-    /// BSV-21 `sym`; for BSV-20 the `tick:` event, then the owner data and inscription JSON.
+    /// `parseBsv20Token`'s tick: the `tick:` event, the owner data, then the inscription JSON. An
+    /// event that is there but empty is no tick; the later sources do not stand in for it.
+    var bsv20Tick: String? {
+        if let event = events.first(where: { $0.hasPrefix("tick:") }) {
+            return nonempty(String(event.dropFirst("tick:".count)))
+        }
+        return nonempty(data["bsv20"]?["tick"]?.stringValue) ?? nonempty(inscriptionJSON?["tick"]?.stringValue)
+    }
+
+    /// BSV-21 `sym`; a BSV-20 tick shows as the same name it is grouped and swept by.
     var tokenSymbol: String? {
-        nonempty(data["bsv21"]?["sym"]?.stringValue)
-            ?? events.first(where: { $0.hasPrefix("tick:") }).flatMap { nonempty(String($0.dropFirst("tick:".count))) }
+        if tokenKind == .bsv20, let tick = bsv20Tick { return tick }
+        return nonempty(data["bsv21"]?["sym"]?.stringValue)
             ?? nonempty(data["bsv20"]?["tick"]?.stringValue)
             ?? nonempty(data["bsv20"]?["sym"]?.stringValue)
             ?? nonempty(inscriptionJSON?["sym"]?.stringValue)
@@ -545,6 +550,17 @@ private struct IndexedOutput: Sendable {
     private enum AmountSource {
         case text(String?)
         case json(JSONValue?)
+
+        /// `asString` in `scan.ts`: an event that is there (even empty), a non-empty string, or a
+        /// finite number.
+        var isPresent: Bool {
+            switch self {
+            case .text(let text): return text != nil
+            case .json(let value):
+                if let text = value?.stringValue { return !text.isEmpty }
+                return value?.doubleValue?.isFinite == true
+            }
+        }
 
         func read() -> TokenAmountRead {
             switch self {
