@@ -60,6 +60,8 @@ final class OneSatClientTests: XCTestCase {
         event: done
         data: {}
 
+
+
         """
     }
 
@@ -208,6 +210,53 @@ final class OneSatClientTests: XCTestCase {
         let calls = await http.calls
         XCTAssertEqual(calls, 2)
         XCTAssertFalse(inventory.balances.isEmpty)
+    }
+
+    /// An answer that stops part-way through a row, or whose last frame is a bare `done` with no
+    /// blank line after it, was cut short: it is read once more, not taken as a bad row or as whole.
+    func test_aFrameCutPartWayIsACutShortAnswer() async throws {
+        let midRow = sse.components(separatedBy: "event: done")[0] + "event: txo\ndata: {\"outpo"
+        let bareDone = sse.components(separatedBy: "event: done")[0] + "event: done\ndata: {}"
+        for cut in [midRow, bareDone] {
+            let http = SequenceHTTP([cut, cut])
+            do {
+                _ = try await OneSatClient(http: http).tokenInventory(forAddress: address)
+                XCTFail("expected a cut-short answer to be refused")
+            } catch OneSatClientError.unreadableStream(let problem) {
+                XCTAssertEqual(problem.kind, .cutShort)
+                XCTAssertEqual(problem.attempts, 2)
+            }
+        }
+    }
+
+    /// The indexer's error event shows its reason, not raw JSON.
+    func test_anIndexerErrorShowsItsReason() async throws {
+        let errored = "event: error\ndata: {\"phase\":\"refresh\",\"error\":\"sync timed out\",\"owner\":\"x\"}\n\n"
+        do {
+            _ = try await OneSatClient(http: SequenceHTTP([errored, errored])).ordinals(forAddress: address)
+            XCTFail("expected the error to be refused")
+        } catch OneSatClientError.unreadableStream(let problem) {
+            XCTAssertEqual(problem.kind, .serverError("sync timed out"))
+            XCTAssertFalse(problem.message.contains("{"), problem.message)
+        }
+    }
+
+    private struct DroppingHTTP: HTTPGet {
+        let bodies: Bodies
+        func get(_ url: URL) async throws -> (status: Int, body: [UInt8]) {
+            let next = await bodies.next()
+            if next == "drop" { throw URLError(.networkConnectionLost) }
+            return (200, Array(next.utf8))
+        }
+    }
+
+    /// A connection lost part-way through the answer is read once more.
+    func test_aDroppedConnectionIsReadOnceMore() async throws {
+        let bodies = Bodies(["drop", sse])
+        let inventory = try await OneSatClient(http: DroppingHTTP(bodies: bodies)).tokenInventory(forAddress: address)
+        XCTAssertFalse(inventory.balances.isEmpty)
+        let calls = await bodies.calls
+        XCTAssertEqual(calls, 2)
     }
 
     /// A row that cannot be read will not read better a second time: it fails at once, naming the row.

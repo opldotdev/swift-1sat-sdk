@@ -176,7 +176,19 @@ public struct OneSatClient: Sendable {
         // same address read whole from another connection shows the bytes were fine to begin with.
         var attempt = 1
         while true {
-            let (status, body) = try await http.get(url)
+            let status: Int
+            let body: [UInt8]
+            do {
+                (status, body) = try await http.get(url)
+            } catch let lost as URLError where lost.code == .networkConnectionLost && attempt == 1 {
+                // The connection dropped part-way through the answer; read it once more.
+                OneSatLog.error(
+                    "OneSatClient owner txos (attempt \(attempt)): GET \(url.host ?? "")\(url.path) lost its connection: \(lost.localizedDescription)",
+                    category: OneSatClientHTTP.category
+                )
+                attempt += 1
+                continue
+            }
             try OneSatClientHTTP.check(
                 (status, body), service: "the 1Sat indexer", operation: "OneSatClient owner txos", method: "GET", url: url
             )
@@ -210,7 +222,9 @@ public struct OneSatClient: Sendable {
         var count = 0
         var complete = false
 
-        for frame in text.components(separatedBy: "\n\n") {
+        // Only a frame closed by a blank line is whole. What follows the last blank line is a
+        // fragment of an answer that was cut short, so it is never read as a row or as `done`.
+        for frame in text.components(separatedBy: "\n\n").dropLast() {
             var event = "message"
             var data = ""
             for line in frame.split(separator: "\n", omittingEmptySubsequences: true) {
@@ -222,7 +236,9 @@ public struct OneSatClient: Sendable {
             }
             if event == "error" {
                 OneSatLog.error("OneSatClient: the 1Sat indexer's owner stream sent an error: \(data)", category: OneSatClientHTTP.category)
-                throw OneSatStreamProblem(kind: .serverError(String(data.prefix(200))), rows: count, bytes: body.count)
+                let reason = OneSatHTTPFailure.serverReason(from: Array(data.utf8))
+                    .map(OneSatLog.redactingQueries) ?? ""
+                throw OneSatStreamProblem(kind: .serverError(reason), rows: count, bytes: body.count)
             }
             if event == "done" { complete = true; break }
             guard event == "txo", !data.isEmpty else { continue }
