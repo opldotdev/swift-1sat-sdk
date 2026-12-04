@@ -270,6 +270,114 @@ final class OneSatClientTests: XCTestCase {
         }
     }
 
+    private func bsv20Inventory(_ rows: [(events: String, data: String)]) async throws -> TokenInventory {
+        var body = ""
+        for (index, row) in rows.enumerated() {
+            body += "event: txo\ndata: {\"outpoint\":\"\(String(repeating: "5", count: 64)).\(index)\",\"satoshis\":1,\"events\":[\(row.events)],\"data\":\(row.data)}\n\n"
+        }
+        body += "event: done\ndata: {}\n\n"
+        let client = OneSatClient(http: StubHTTP(status: 200, body: Array(body.utf8)))
+        return try await client.tokenInventory(forAddress: address)
+    }
+
+    /// `parseBsv20Token`: tick, amount and decimals from the events alone name the row.
+    func test_bsv20TickAndDecimalsComeFromEventsAlone() async throws {
+        let inventory = try await bsv20Inventory([
+            (#""1sat","insc","tick:SHUA","amt:123456","dec:2""#, #"{}"#)
+        ])
+        XCTAssertEqual(
+            inventory.balances,
+            [TokenBalance(tokenID: "SHUA", amount: 123_456, symbol: "SHUA", decimals: 2, kind: .bsv20)]
+        )
+        XCTAssertTrue(inventory.unreadable.isEmpty)
+    }
+
+    /// The `amt:` event is read before the owner data, as `parseBsv20Token` does.
+    func test_bsv20AmountEventComesBeforeOwnerData() async throws {
+        let inventory = try await bsv20Inventory([
+            (#""1sat","insc","tick:SHUA","amt:7""#, #"{"bsv20":{"tick":"SHUA","amt":"9"}}"#)
+        ])
+        XCTAssertEqual(inventory.balances.first?.amount, 7)
+    }
+
+    /// An amount above `UInt64.max` is no balance of 0 and no row: the output is listed unreadable.
+    func test_bsv20AmountAboveUInt64IsUnreadableNotAZeroRow() async throws {
+        let huge = "99999999999999999999"
+        let inventory = try await bsv20Inventory([
+            (#""1sat","insc","tick:AAAA","amt:\#(huge)""#, #"{}"#),
+            (#""1sat","insc""#, #"{"bsv20":{"tick":"BBBB","amt":"\#(huge)"}}"#),
+            (#""1sat","insc""#, #"{"insc":{"json":{"p":"bsv-20","op":"transfer","tick":"CCCC","amt":"\#(huge)"}}}"#),
+        ])
+        XCTAssertTrue(inventory.balances.isEmpty)
+        XCTAssertEqual(inventory.unreadable.map(\.vout), [0, 1, 2])
+        XCTAssertEqual(inventory.listed.count, 3, "still listed, so never swept as a bare ordinal")
+    }
+
+    /// A BSV-20 deploy inscription has a tick but no `amt`: not a balance, so no 0 row, but kept
+    /// in the unreadable list. A real transfer beside it still reads.
+    func test_bsv20DeployIsNotAZeroBalance() async throws {
+        let inventory = try await bsv20Inventory([
+            (#""1sat","insc","type:application/bsv-20""#,
+             #"{"insc":{"file":{"type":"application/bsv-20"},"json":{"p":"bsv-20","op":"deploy","tick":"NEWT","max":"21000000","lim":"1000"}}}"#),
+            (#""1sat","insc","tick:GOOD","amt:5""#, #"{}"#),
+        ])
+        XCTAssertEqual(inventory.balances, [TokenBalance(tokenID: "GOOD", amount: 5, symbol: "GOOD", kind: .bsv20)])
+        XCTAssertEqual(inventory.unreadable.map(\.vout), [0])
+    }
+
+    /// JSON numbers: a whole one that is exact reads; one past 2^53 has lost digits and is unreadable.
+    func test_bsv20JSONNumberAmounts() async throws {
+        let inventory = try await bsv20Inventory([
+            (#""1sat","insc""#, #"{"bsv20":{"tick":"NUMA","amt":1500,"dec":"3"}}"#),
+            (#""1sat","insc""#, #"{"bsv20":{"tick":"NUMB","amt":1e30}}"#),
+            (#""1sat","insc""#, #"{"insc":{"json":{"tick":"NUMC","amt":42,"dec":1}}}"#),
+        ])
+        XCTAssertEqual(
+            inventory.balances,
+            [
+                TokenBalance(tokenID: "NUMA", amount: 1500, symbol: "NUMA", decimals: 3, kind: .bsv20),
+                TokenBalance(tokenID: "NUMC", amount: 42, symbol: "NUMC", decimals: 1, kind: .bsv20),
+            ]
+        )
+        XCTAssertEqual(inventory.unreadable.map(\.vout), [1])
+    }
+
+    /// A JSON number from 2^53 up cannot be told from its neighbours once decoded, so it is listed
+    /// unreadable rather than swept under an amount it may not hold. One below still reads.
+    func test_bsv20JSONNumberAt2To53IsUnreadable() async throws {
+        let inventory = try await bsv20Inventory([
+            (#""1sat","insc""#, #"{"bsv20":{"tick":"EDGE","amt":9007199254740992}}"#),
+            (#""1sat","insc""#, #"{"bsv20":{"tick":"BELO","amt":9007199254740991}}"#),
+        ])
+        XCTAssertEqual(
+            inventory.balances,
+            [TokenBalance(tokenID: "BELO", amount: 9_007_199_254_740_991, symbol: "BELO", kind: .bsv20)]
+        )
+        XCTAssertEqual(inventory.unreadable.map(\.vout), [0])
+    }
+
+    /// The tick a BSV-20 row is grouped and swept by is the one it shows: the `tick:` event first.
+    func test_bsv20TickIsTheSameForIdentityAndDisplay() async throws {
+        let inventory = try await bsv20Inventory([
+            (#""1sat","insc","tick:SHUA","amt:3""#, #"{"bsv20":{"tick":"OTHER","amt":"3"}}"#)
+        ])
+        XCTAssertEqual(inventory.balances, [TokenBalance(tokenID: "SHUA", amount: 3, symbol: "SHUA", kind: .bsv20)])
+    }
+
+    /// The first amount that is there is the amount: a later source never stands in for one that
+    /// is 0 or too large.
+    func test_invalidFirstAmountIsNotReplacedByALaterOne() async throws {
+        let id = String(repeating: "e", count: 64) + "_0"
+        let inventory = try await bsv20Inventory([
+            (#""bsv21:\#(id)","amt:75""#, #"{"bsv21":{"id":"\#(id)","amt":"0"}}"#),
+            (#""1sat","insc","tick:BIGG","amt:99999999999999999999""#, #"{"bsv20":{"tick":"BIGG","amt":"5"}}"#),
+            (#""1sat","insc","tick:GOOD","amt:4""#, #"{}"#),
+        ])
+        XCTAssertEqual(inventory.balances, [TokenBalance(tokenID: "GOOD", amount: 4, symbol: "GOOD", kind: .bsv20)])
+        XCTAssertEqual(inventory.unreadable.map(\.vout), [0, 1])
+        XCTAssertFalse(inventory.outputs.contains { $0.vout == 0 || $0.vout == 1 })
+    }
+
     /// G14: the remaining `scan.ts` token signals keep an output off the ordinal path, and
     /// BSV-21 wins over a tick.
     func test_inscriptionTokenSignalsAreTokens() async throws {

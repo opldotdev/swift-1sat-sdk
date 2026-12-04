@@ -73,16 +73,18 @@ public struct OneSatClient: Sendable {
             if let parsed = output.tokenAmount {
                 tokenAmount = parsed
             } else {
-                // Logged and listed, not thrown: one unreadable output must not hide the rest
-                // (`scan.ts` `groupBsv21Tokens` omits an output with no amount).
+                // Logged and listed, not thrown: one unreadable output must not hide the rest.
+                // It gets no balance row, as in `scan.ts`: `groupBsv20Tokens` and
+                // `groupBsv21Tokens` omit an output with no parseable amount, and the plan
+                // counts it as left over (`unparsedBsv20`). A BSV-20 deploy inscription (a `tick`,
+                // `max` and `lim`, no `amt`) or an amount above `UInt64.max` lands here; neither is a
+                // balance of 0, so neither is shown as one.
                 OneSatLog.error(
                     "OneSatClient.tokenBalances: \(output.txid).\(output.vout) (token \(tokenID)) has no readable amount; it is listed as unreadable",
                     category: OneSatClientHTTP.category
                 )
                 unreadable.append(OutputRef(txid: output.txid, vout: output.vout))
-                // A BSV-20 output without an amount kept its zero row before; keep that.
-                guard !output.hasBsv21Event else { continue }
-                tokenAmount = 0
+                continue
             }
 
             if balances[tokenID] == nil {
@@ -292,6 +294,12 @@ public struct TokenOutput: Equatable, Sendable {
     }
 }
 
+enum TokenAmountRead: Equatable {
+    case value(UInt64)
+    case tooLarge
+    case none
+}
+
 /// Represents the aggregate a wallet displays instead of individual fungible token outputs.
 public struct TokenBalance: Equatable, Sendable {
     public let tokenID: String
@@ -445,6 +453,8 @@ private struct IndexedOutput: Sendable {
     }
 
     var tokenID: String? {
+        // A BSV-20 tick is grouped, swept and shown by the one name `bsv20Tick` reads.
+        if tokenKind == .bsv20, let tick = bsv20Tick { return tick }
         if let id = events.first(where: { $0.hasPrefix("bsv21:") }).map({
             String($0.dropFirst("bsv21:".count))
         }).flatMap({ $0.isEmpty ? nil : $0 }) {
@@ -479,36 +489,99 @@ private struct IndexedOutput: Sendable {
         data["insc"]?["json"]
     }
 
-    /// `scan.ts` `parseBsv21Amount`: data, then inscription JSON, then the `amt:` event; an
-    /// amount of 0 or less is no amount.
-    var tokenAmount: UInt64? {
-        let amount = integerAmount(data["bsv21"]?["amt"])
-            ?? integerAmount(data["bsv20"]?["amt"])
-            ?? integerAmount(inscriptionJSON?["amt"])
-            ?? events.first(where: { $0.hasPrefix("amt:") }).flatMap { UInt64($0.dropFirst("amt:".count)) }
-        guard let amount, amount > 0 else { return nil }
-        return amount
+    /// What an output's amount reads as, the way `scan.ts` reads it: the first source that is
+    /// present is the amount, and it is then checked; a later source never stands in for one that
+    /// is present but not a whole number above 0. For a BSV-21 token the order is the data, the
+    /// inscription JSON, then the `amt:` event (`parseBsv21Amount`); for a BSV-20 tick the `amt:`
+    /// event, the owner data, then the inscription JSON (`parseBsv20Token`). An amount that is
+    /// written but cannot be held exactly (above `UInt64.max`, or a JSON number from 2^53 up, where
+    /// a `Double` no longer tells neighbouring integers apart) is `tooLarge`, never 0.
+    var tokenAmountRead: TokenAmountRead {
+        let event = events.first(where: { $0.hasPrefix("amt:") }).map { String($0.dropFirst("amt:".count)) }
+        let candidates: [AmountSource]
+        if tokenKind == .bsv21 {
+            candidates = [
+                .json(data["bsv21"]?["amt"]), .json(data["bsv20"]?["amt"]), .json(inscriptionJSON?["amt"]),
+                .text(event),
+            ]
+        } else {
+            candidates = [
+                .text(event), .json(data["bsv20"]?["amt"]), .json(data["bsv21"]?["amt"]),
+                .json(inscriptionJSON?["amt"]),
+            ]
+        }
+        guard let source = candidates.first(where: \.isPresent) else { return .none }
+        return source.read()
     }
 
+    var tokenAmount: UInt64? {
+        if case .value(let amount) = tokenAmountRead { return amount }
+        return nil
+    }
+
+    /// `parseBsv20Token`'s tick: the `tick:` event, the owner data, then the inscription JSON. An
+    /// event that is there but empty is no tick; the later sources do not stand in for it.
+    var bsv20Tick: String? {
+        if let event = events.first(where: { $0.hasPrefix("tick:") }) {
+            return nonempty(String(event.dropFirst("tick:".count)))
+        }
+        return nonempty(data["bsv20"]?["tick"]?.stringValue) ?? nonempty(inscriptionJSON?["tick"]?.stringValue)
+    }
+
+    /// BSV-21 `sym`; a BSV-20 tick shows as the same name it is grouped and swept by.
     var tokenSymbol: String? {
-        nonempty(data["bsv21"]?["sym"]?.stringValue)
+        if tokenKind == .bsv20, let tick = bsv20Tick { return tick }
+        return nonempty(data["bsv21"]?["sym"]?.stringValue)
             ?? nonempty(data["bsv20"]?["tick"]?.stringValue)
             ?? nonempty(data["bsv20"]?["sym"]?.stringValue)
             ?? nonempty(inscriptionJSON?["sym"]?.stringValue)
             ?? nonempty(inscriptionJSON?["tick"]?.stringValue)
     }
 
+    /// Owner data, inscription JSON, then the `dec:` event (`parseBsv20Token`).
     var tokenDecimals: Int {
         integer(data["bsv21"]?["dec"])
             ?? integer(data["bsv20"]?["dec"])
             ?? integer(inscriptionJSON?["dec"])
+            ?? events.first(where: { $0.hasPrefix("dec:") }).flatMap { Int($0.dropFirst("dec:".count)) }
             ?? 0
     }
 
-    private func integerAmount(_ value: JSONValue?) -> UInt64? {
-        if let text = value?.stringValue { return UInt64(text) }
-        if let number = value?.intValue { return UInt64(exactly: number) }
-        return nil
+    private enum AmountSource {
+        case text(String?)
+        case json(JSONValue?)
+
+        /// `asString` in `scan.ts`: an event that is there (even empty), a non-empty string, or a
+        /// finite number.
+        var isPresent: Bool {
+            switch self {
+            case .text(let text): return text != nil
+            case .json(let value):
+                if let text = value?.stringValue { return !text.isEmpty }
+                return value?.doubleValue?.isFinite == true
+            }
+        }
+
+        func read() -> TokenAmountRead {
+            switch self {
+            case .text(let text):
+                guard let text else { return .none }
+                return Self.whole(text)
+            case .json(let value):
+                if let text = value?.stringValue { return Self.whole(text) }
+                guard let number = value?.doubleValue, number.isFinite, number > 0 else { return .none }
+                // A JSON number is a Double: whole and below 2^53 it is exact; above, digits are gone.
+                if number == number.rounded(), number <= 9_007_199_254_740_991 { return .value(UInt64(number)) }
+                return number == number.rounded() ? .tooLarge : .none
+            }
+        }
+
+        /// ASCII digits only. 0 is no amount; a run of digits too big for `UInt64` is `tooLarge`.
+        private static func whole(_ text: String) -> TokenAmountRead {
+            guard !text.isEmpty, text.utf8.allSatisfy({ (48...57).contains($0) }) else { return .none }
+            if let amount = UInt64(text) { return amount > 0 ? .value(amount) : .none }
+            return .tooLarge
+        }
     }
 
     private func integer(_ value: JSONValue?) -> Int? {
