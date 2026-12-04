@@ -63,7 +63,7 @@ final class OrdLockDelistingTests: XCTestCase {
             storage: StorageClient(endpoint: URL(string: "https://example.invalid")!, transport: transport),
             auth: AuthID(identityKey: Hex.encode(fixture.key.publicKey.compressedBytes))
         )
-        let inputs = try (0..<2).map { index in
+        let inputs = (0..<2).map { index in
             AssetSweep.OrdinalInput(
                 outpoint: fixture.spend.inputs[index].previousOutput.description,
                 satoshis: 1,

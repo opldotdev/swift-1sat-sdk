@@ -137,7 +137,7 @@ final class ListingOverlaySubmitTests: XCTestCase {
                 "outpoint": fundingOutpoint,
                 "satoshis": 60_000,
                 "spendable": true,
-                "customInstructions": try funding.instructions.encoded(includeSelfCounterparty: true),
+                "customInstructions": funding.instructions.encoded(includeSelfCounterparty: true),
                 "tags": [
                     OneSatConstants.ordlockFundingTag,
                     OneSatConstants.depositHoldTag(untilMilliseconds: holdUntil),
