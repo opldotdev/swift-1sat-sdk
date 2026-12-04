@@ -192,6 +192,82 @@ final class OneSatScannerTests: XCTestCase {
         var events: [AssetScanProgress] { lock.withLock { stored } }
     }
 
+    /// A source cut short on the way is read once more; the second read is whole and the scan
+    /// succeeds. A weak connection is likeliest to damage the largest source.
+    func test_aSourceCutShortIsReadOnceMore() async throws {
+        let (txid, raw, rows) = try singleSatSource()
+        let http = FlakySourceHTTP(stream: Array(rows.utf8), bodies: [Array(raw.prefix(raw.count / 2)), raw])
+        let outputs = try await OneSatScanner(http: http).scan(address: address)
+        XCTAssertEqual(outputs.map(\.txid), [txid])
+        let reads = await http.sourceReads
+        XCTAssertEqual(reads, 2)
+    }
+
+    /// A source that stays unreadable is refused by naming the transaction, the bytes that came and
+    /// where the reader stopped, not with a bare "could not be read".
+    func test_aSourceThatStaysCutShortNamesItsTransactionAndSize() async throws {
+        let (txid, raw, rows) = try singleSatSource()
+        let cut = Array(raw.prefix(raw.count / 2))
+        let http = FlakySourceHTTP(stream: Array(rows.utf8), bodies: [cut, cut])
+        do {
+            _ = try await OneSatScanner(http: http).scan(address: address)
+            XCTFail("a cut-short source must not scan")
+        } catch AssetScannerError.sourceUnreadable(let named, let bytes, let reason) {
+            XCTAssertEqual(named, txid)
+            XCTAssertEqual(bytes, cut.count)
+            XCTAssertFalse(reason.isEmpty)
+            let text = AssetScannerError.sourceUnreadable(txid: named, byteCount: bytes, reason: reason).localizedDescription
+            XCTAssertTrue(text.contains(txid), text)
+            XCTAssertTrue(text.contains("\(cut.count) bytes"), text)
+        }
+        let reads = await http.sourceReads
+        XCTAssertEqual(reads, 2, "read once more, then refused")
+    }
+
+    /// Every source of the address that failed a migration on a phone ("1sAK…b1Ad": 62 outputs,
+    /// one of them the 6,151,011-byte audio inscription) reads and checks against its txid. Reads
+    /// the live 1Sat API only; nothing is signed or sent.
+    func test_liveTheAddressThatFailedAMigrationScans() async throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["TEST_RUNNER_LIVE_CHAIN"] != nil,
+            "set TEST_RUNNER_LIVE_CHAIN to hit the real 1Sat API"
+        )
+        let outputs = try await OneSatScanner(network: .mainnet).scan(address: "1sAKwr8yoSQEk6hNtXo3CyYiB8VuKb1Ad")
+        XCTAssertGreaterThan(outputs.count, 0)
+        XCTAssertTrue(outputs.contains { $0.lockingScript.count == 6_150_806 })
+    }
+
+    private func singleSatSource() throws -> (txid: String, raw: [UInt8], rows: String) {
+        let script = try Script(bytes: [UInt8](repeating: 0x51, count: 3_000), maximumByteCount: 10_000)
+        let source = Transaction(version: 1, inputs: [], outputs: [
+            TransactionOutput(satoshis: 1, lockingScript: script),
+        ], lockTime: 0)
+        let txid = try source.transactionID(limits: Sweep.sourceLimits).displayHex
+        let rows = """
+            event: txo
+            data: {"outpoint":"\(txid).0","satoshis":1,"events":["insc"]}
+
+            event: done
+            data: {}
+
+            """
+        return (txid, try source.serialized(limits: Sweep.sourceLimits), rows)
+    }
+
+    private actor FlakySourceHTTP: HTTPGet {
+        let stream: [UInt8]
+        private var bodies: [[UInt8]]
+        private(set) var sourceReads = 0
+
+        init(stream: [UInt8], bodies: [[UInt8]]) { self.stream = stream; self.bodies = bodies }
+
+        func get(_ url: URL) async throws -> (status: Int, body: [UInt8]) {
+            if url.path.hasSuffix("/txos") { return (200, stream) }
+            sourceReads += 1
+            return (200, bodies.isEmpty ? [] : bodies.removeFirst())
+        }
+    }
+
     private actor RoutedHTTP: HTTPGet {
         let stream: [UInt8]
         let raws: [String: [UInt8]]
