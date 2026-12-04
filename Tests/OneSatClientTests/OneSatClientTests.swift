@@ -60,6 +60,8 @@ final class OneSatClientTests: XCTestCase {
         event: done
         data: {}
 
+
+
         """
     }
 
@@ -184,17 +186,109 @@ final class OneSatClientTests: XCTestCase {
         ])
     }
 
+    private actor Bodies {
+        private var bodies: [String]
+        private(set) var calls = 0
+        init(_ bodies: [String]) { self.bodies = bodies }
+        func next() -> String { calls += 1; return bodies.removeFirst() }
+    }
+
+    private struct SequenceHTTP: HTTPGet {
+        let bodies: Bodies
+        init(_ bodies: [String]) { self.bodies = Bodies(bodies) }
+        var calls: Int { get async { await bodies.calls } }
+        func get(_ url: URL) async throws -> (status: Int, body: [UInt8]) {
+            (200, Array(await bodies.next().utf8))
+        }
+    }
+
+    /// A listing cut short on the way is read once more, and the whole one is used.
+    func test_aListingCutShortIsReadOnceMore() async throws {
+        let cut = sse.components(separatedBy: "event: done")[0]
+        let http = SequenceHTTP([cut, sse])
+        let inventory = try await OneSatClient(http: http).tokenInventory(forAddress: address)
+        let calls = await http.calls
+        XCTAssertEqual(calls, 2)
+        XCTAssertFalse(inventory.balances.isEmpty)
+    }
+
+    /// An answer that stops part-way through a row, or whose last frame is a bare `done` with no
+    /// blank line after it, was cut short: it is read once more, not taken as a bad row or as whole.
+    func test_aFrameCutPartWayIsACutShortAnswer() async throws {
+        let midRow = sse.components(separatedBy: "event: done")[0] + "event: txo\ndata: {\"outpo"
+        let bareDone = sse.components(separatedBy: "event: done")[0] + "event: done\ndata: {}"
+        for cut in [midRow, bareDone] {
+            let http = SequenceHTTP([cut, cut])
+            do {
+                _ = try await OneSatClient(http: http).tokenInventory(forAddress: address)
+                XCTFail("expected a cut-short answer to be refused")
+            } catch OneSatClientError.unreadableStream(let problem) {
+                XCTAssertEqual(problem.kind, .cutShort)
+                XCTAssertEqual(problem.attempts, 2)
+            }
+        }
+    }
+
+    /// The indexer's error event shows its reason, not raw JSON.
+    func test_anIndexerErrorShowsItsReason() async throws {
+        let errored = "event: error\ndata: {\"phase\":\"refresh\",\"error\":\"sync timed out\",\"owner\":\"x\"}\n\n"
+        do {
+            _ = try await OneSatClient(http: SequenceHTTP([errored, errored])).ordinals(forAddress: address)
+            XCTFail("expected the error to be refused")
+        } catch OneSatClientError.unreadableStream(let problem) {
+            XCTAssertEqual(problem.kind, .serverError("sync timed out"))
+            XCTAssertFalse(problem.message.contains("{"), problem.message)
+        }
+    }
+
+    private struct DroppingHTTP: HTTPGet {
+        let bodies: Bodies
+        func get(_ url: URL) async throws -> (status: Int, body: [UInt8]) {
+            let next = await bodies.next()
+            if next == "drop" { throw URLError(.networkConnectionLost) }
+            return (200, Array(next.utf8))
+        }
+    }
+
+    /// A connection lost part-way through the answer is read once more.
+    func test_aDroppedConnectionIsReadOnceMore() async throws {
+        let bodies = Bodies(["drop", sse])
+        let inventory = try await OneSatClient(http: DroppingHTTP(bodies: bodies)).tokenInventory(forAddress: address)
+        XCTAssertFalse(inventory.balances.isEmpty)
+        let calls = await bodies.calls
+        XCTAssertEqual(calls, 2)
+    }
+
+    /// A row that cannot be read will not read better a second time: it fails at once, naming the row.
+    func test_anUnreadableRowFailsAtOnceNamingIt() async throws {
+        let bad = "event: txo\ndata: {\"outpoint\":\"nope\",\"satoshis\":1}\n\nevent: done\ndata: {}\n\n"
+        let http = SequenceHTTP([bad, bad])
+        do {
+            _ = try await OneSatClient(http: http).ordinals(forAddress: address)
+            XCTFail("expected the row to be refused")
+        } catch OneSatClientError.unreadableStream(let problem) {
+            XCTAssertEqual(problem.kind, .unreadableRow(1))
+            let calls = await http.calls
+            XCTAssertEqual(calls, 1)
+            XCTAssertTrue(problem.message.contains("Row 1"), problem.message)
+        }
+    }
+
     /// A truncated listing could let a token pass as an ordinal, so it is refused.
     func test_aListingWithoutDoneOrAtTheRowLimitIsRefused() async throws {
         let noDone = sse.components(separatedBy: "event: done")[0]
         let errored = noDone + "event: error\ndata: boom\n\nevent: done\ndata: {}\n\n"
-        for body in [noDone, errored] {
+        for (body, kind) in [(noDone, OneSatStreamProblem.Kind.cutShort), (errored, .serverError("boom"))] {
             let client = OneSatClient(http: StubHTTP(status: 200, body: Array(body.utf8)))
             do {
                 _ = try await client.tokenInventory(forAddress: address)
                 XCTFail("expected an incomplete listing to be refused")
             } catch let error as OneSatClientError {
-                XCTAssertEqual(error, .unreadableResponse)
+                guard case .unreadableStream(let problem) = error else { return XCTFail("\(error)") }
+                XCTAssertEqual(problem.kind, kind)
+                XCTAssertEqual(problem.attempts, 2, "read once more before giving up")
+                XCTAssertEqual(problem.bytes, body.utf8.count)
+                XCTAssertTrue(problem.message.contains("/1sat/owner/"), problem.message)
             }
         }
         let rows = (0..<10_000).map {
