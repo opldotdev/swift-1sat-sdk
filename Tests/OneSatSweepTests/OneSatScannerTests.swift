@@ -352,7 +352,7 @@ final class OneSatScannerTests: XCTestCase {
         )
         let txid = "9af8a71414615e4d76bbfbf574d29acb773a2f9e52794a49724913b156212abe"
         let url = OneSatAPI.mainnetURL.appendingPathComponent("1sat/beef/\(txid)/tx")
-        let (status, body) = try await URLSessionHTTPGet(maximumResponseBytes: OneSatScanner.maximumResponseByteCount).get(url)
+        let (status, body) = try await URLSessionHTTPGet(maximumResponseBytes: OneSatScanner.maximumSourceByteCount).get(url)
         XCTAssertEqual(status, 200)
         XCTAssertEqual(body.count, 6_151_011)
         let tx = try Transaction(bytes: body, limits: Sweep.sourceLimits)
@@ -360,12 +360,35 @@ final class OneSatScannerTests: XCTestCase {
         XCTAssertEqual(tx.outputs[0].lockingScript.bytes.count, 6_150_806)
     }
 
-    /// The scanner's transport takes any source its parser reads, so a source past the old 16 MiB
-    /// transport bound is not refused before it is parsed.
+    /// The scanner's source transport takes any source its parser reads, so a source past the old
+    /// 16 MiB transport bound is not refused before it is parsed.
     func test_theScannerDownloadsWhatItParses() {
-        XCTAssertEqual(OneSatScanner.maximumResponseByteCount, Sweep.sourceLimits.maximumTransactionByteCount)
-        XCTAssertGreaterThan(OneSatScanner.maximumResponseByteCount, 16 << 20)
+        XCTAssertEqual(OneSatScanner.maximumSourceByteCount, Sweep.sourceLimits.maximumTransactionByteCount)
+        XCTAssertGreaterThan(OneSatScanner.maximumSourceByteCount, 16 << 20)
         XCTAssertEqual(Sweep.sourceLimits.maximumScriptByteCount, UInt64(Sweep.consensusMaximumTransactionByteCount))
+    }
+
+    /// Only source transactions are read through the source transport; the owner stream is not,
+    /// so a hostile or broken stream keeps the ordinary bound.
+    func test_onlySourcesUseTheSourceTransport() async throws {
+        let source = Transaction(version: 1, inputs: [], outputs: [
+            TransactionOutput(satoshis: 1, lockingScript: try Script(bytes: [0x51], maximumByteCount: 1)),
+        ], lockTime: 0)
+        let txid = try source.transactionID(limits: Sweep.sourceLimits).displayHex
+        let rows = """
+            event: txo
+            data: {"outpoint":"\(txid).0","satoshis":1,"events":["insc","type:audio/mpeg"]}
+
+            event: done
+            data: {}
+
+            """
+        let streams = RoutedHTTP(stream: Array(rows.utf8), raws: [:])
+        let sources = RoutedHTTP(stream: [], raws: [
+            "/1sat/beef/\(txid)/tx": try source.serialized(limits: Sweep.sourceLimits),
+        ])
+        let outputs = try await OneSatScanner(http: streams, sourceHTTP: sources).scan(address: address)
+        XCTAssertEqual(outputs.map(\.kind), [.ordinal])
     }
 
     /// Reading a large source does not loosen what a sweep may build: the builder keeps its own
