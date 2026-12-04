@@ -47,7 +47,25 @@ public struct BSV20: Equatable, Sendable {
 
     public static func decode(_ script: Script) -> BSV20? {
         guard let inscription = Inscription.decode(script),
-              inscription.contentType == "application/bsv-20",
+              let identity = identify(inscription)
+        else { return nil }
+
+        let amount = identity.amount
+        if identity.operation == .transfer || identity.operation == .burn {
+            guard let amount, (try? validateAmount(amount)) != nil else { return nil }
+        }
+        return BSV20(
+            tokenData: TokenData(operation: identity.operation, tick: identity.tick, amount: amount),
+            inscription: inscription
+        )
+    }
+
+    /// What makes an inscription a tick-based BSV-20 one, without judging its amount: an
+    /// `application/bsv-20` JSON body with `"p":"bsv-20"`, no `id` (an `id` makes it BSV-21), a
+    /// known `op` and a valid `tick`. `amount` is the `amt` field when it is a JSON string, as
+    /// written and unchecked; any other `amt` is nil.
+    public static func identify(_ inscription: Inscription) -> TokenData? {
+        guard inscription.contentType == "application/bsv-20",
               let text = String(bytes: inscription.content, encoding: .utf8),
               let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)),
               let json = object as? [String: Any],
@@ -58,15 +76,7 @@ public struct BSV20: Equatable, Sendable {
               let tick = json["tick"] as? String,
               (try? validateTick(tick)) != nil
         else { return nil }
-
-        let amount = json["amt"] as? String
-        if operation == .transfer || operation == .burn {
-            guard let amount, (try? validateAmount(amount)) != nil else { return nil }
-        }
-        return BSV20(
-            tokenData: TokenData(operation: operation, tick: tick, amount: amount),
-            inscription: inscription
-        )
+        return TokenData(operation: operation, tick: tick, amount: json["amt"] as? String)
     }
 
     private static func inscription(for data: TokenData) throws -> Inscription {
