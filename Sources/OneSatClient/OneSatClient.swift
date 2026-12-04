@@ -172,18 +172,32 @@ public struct OneSatClient: Sendable {
         ]
         guard let url = components.url else { throw OneSatClientError.unreadableResponse }
 
-        let (status, body) = try await http.get(url)
-        try OneSatClientHTTP.check(
-            (status, body), service: "the 1Sat indexer", operation: "OneSatClient owner txos", method: "GET", url: url
-        )
-        do {
-            return try Self.parse(sse: body, limit: Self.outputLimit)
-        } catch {
-            OneSatLog.unreadable(
-                "OneSatClient owner txos", method: "GET", url: url, body: body, error: error,
-                category: OneSatClientHTTP.category
+        // A listing cut short, or one the indexer ended with an error, is read once more: the
+        // same address read whole from another connection shows the bytes were fine to begin with.
+        var attempt = 1
+        while true {
+            let (status, body) = try await http.get(url)
+            try OneSatClientHTTP.check(
+                (status, body), service: "the 1Sat indexer", operation: "OneSatClient owner txos", method: "GET", url: url
             )
-            throw error
+            do {
+                return try Self.parse(sse: body, limit: Self.outputLimit)
+            } catch let problem as OneSatStreamProblem {
+                OneSatLog.unreadable(
+                    "OneSatClient owner txos (attempt \(attempt))", method: "GET", url: url, body: body, error: problem,
+                    category: OneSatClientHTTP.category
+                )
+                if problem.isWorthAnotherRead, attempt == 1 {
+                    attempt += 1
+                    continue
+                }
+                throw OneSatClientError.unreadableStream(
+                    OneSatStreamProblem(
+                        kind: problem.kind, rows: problem.rows, bytes: problem.bytes,
+                        endpoint: "\(url.host ?? "") \(url.path)", attempts: attempt
+                    )
+                )
+            }
         }
     }
 
@@ -208,7 +222,7 @@ public struct OneSatClient: Sendable {
             }
             if event == "error" {
                 OneSatLog.error("OneSatClient: the 1Sat indexer's owner stream sent an error: \(data)", category: OneSatClientHTTP.category)
-                throw OneSatClientError.unreadableResponse
+                throw OneSatStreamProblem(kind: .serverError(String(data.prefix(200))), rows: count, bytes: body.count)
             }
             if event == "done" { complete = true; break }
             guard event == "txo", !data.isEmpty else { continue }
@@ -220,7 +234,7 @@ public struct OneSatClient: Sendable {
                   let (txid, vout) = OneSatScanner.splitOutpoint(outpoint),
                   let satoshisValue = json["satoshis"]?.intValue,
                   let satoshis = UInt64(exactly: satoshisValue) else {
-                throw OneSatClientError.unreadableResponse
+                throw OneSatStreamProblem(kind: .unreadableRow(count), rows: count - 1, bytes: body.count)
             }
             if let spend = json["spend"]?.stringValue, !spend.isEmpty { continue }
 
@@ -236,7 +250,7 @@ public struct OneSatClient: Sendable {
         }
         guard complete else {
             OneSatLog.error("OneSatClient: the 1Sat indexer's owner stream ended without done", category: OneSatClientHTTP.category)
-            throw OneSatClientError.unreadableResponse
+            throw OneSatStreamProblem(kind: .cutShort, rows: count, bytes: body.count)
         }
         return outputs
     }
@@ -358,6 +372,9 @@ public struct TokenInventory: Equatable, Sendable {
 /// Distinguishes transport failures from data that cannot safely represent an asset balance.
 public enum OneSatClientError: Error, Equatable, Sendable, LocalizedError, CustomDebugStringConvertible {
     case unreadableResponse
+    /// The indexer's owner listing could not be used; the problem says why, where, and how much
+    /// had arrived.
+    case unreadableStream(OneSatStreamProblem)
     /// The owner stream reached its row limit, so the read is incomplete.
     case outputLimitReached(limit: Int)
     /// `detail` carries the service, host, path, server reason and body; it does not take part
@@ -368,6 +385,8 @@ public enum OneSatClientError: Error, Equatable, Sendable, LocalizedError, Custo
         switch self {
         case .unreadableResponse:
             "A 1Sat service sent an answer this wallet could not read."
+        case .unreadableStream(let problem):
+            problem.message
         case .outputLimitReached(let limit):
             "This address has \(limit) or more outputs, more than one read can list; the list is incomplete."
         case .httpFailure(_, let detail?):
@@ -381,6 +400,8 @@ public enum OneSatClientError: Error, Equatable, Sendable, LocalizedError, Custo
         switch self {
         case .unreadableResponse:
             "OneSatClientError.unreadableResponse"
+        case .unreadableStream(let problem):
+            "OneSatClientError.unreadableStream: \(problem.message)"
         case .outputLimitReached(let limit):
             "OneSatClientError.outputLimitReached(limit: \(limit))"
         case .httpFailure(let status, let detail):
@@ -391,6 +412,7 @@ public enum OneSatClientError: Error, Equatable, Sendable, LocalizedError, Custo
     public static func == (lhs: OneSatClientError, rhs: OneSatClientError) -> Bool {
         switch (lhs, rhs) {
         case (.unreadableResponse, .unreadableResponse): true
+        case (.unreadableStream(let a), .unreadableStream(let b)): a.kind == b.kind
         case (.outputLimitReached(let a), .outputLimitReached(let b)): a == b
         case (.httpFailure(let a, _), .httpFailure(let b, _)): a == b
         default: false
@@ -600,4 +622,57 @@ private struct TokenAccumulator {
     var symbol: String?
     var decimals: Int
     var kind: TokenKind
+}
+
+/// Why the indexer's owner listing could not be used, with what had arrived and from where.
+public struct OneSatStreamProblem: Error, Equatable, Sendable {
+    public enum Kind: Equatable, Sendable {
+        /// The answer ended before its end marker: it was cut short on the way.
+        case cutShort
+        /// The indexer ended the listing with an error of its own.
+        case serverError(String)
+        /// Row `n` (counting from 1) was not a listing row this wallet can read.
+        case unreadableRow(Int)
+    }
+
+    public let kind: Kind
+    /// Rows read before the problem.
+    public let rows: Int
+    /// Bytes received.
+    public let bytes: Int
+    /// Host and path of the listing, once known.
+    public let endpoint: String?
+    /// How many times the listing was read.
+    public let attempts: Int
+
+    public init(kind: Kind, rows: Int, bytes: Int, endpoint: String? = nil, attempts: Int = 1) {
+        self.kind = kind
+        self.rows = rows
+        self.bytes = bytes
+        self.endpoint = endpoint
+        self.attempts = attempts
+    }
+
+    /// A cut-short answer or an indexer error may not happen again; a row that cannot be read will.
+    var isWorthAnotherRead: Bool {
+        if case .unreadableRow = kind { return false }
+        return true
+    }
+
+    public var message: String {
+        let what: String
+        switch kind {
+        case .cutShort:
+            what = "The 1Sat indexer's list of this address's outputs was cut short: \(bytes) bytes and \(rows) rows arrived, without the end of the list."
+        case .serverError(let reason):
+            what = "The 1Sat indexer stopped listing this address's outputs after \(rows) rows with an error: \(reason.isEmpty ? "no reason given" : reason)."
+        case .unreadableRow(let row):
+            what = "Row \(row) of the 1Sat indexer's list of this address's outputs could not be read (\(bytes) bytes received)."
+        }
+        let tries = attempts > 1 ? " It was read \(attempts) times." : ""
+        let place = endpoint.map { " (\($0))" } ?? ""
+        return what + tries + place
+    }
+
+    public static func == (lhs: OneSatStreamProblem, rhs: OneSatStreamProblem) -> Bool { lhs.kind == rhs.kind }
 }
