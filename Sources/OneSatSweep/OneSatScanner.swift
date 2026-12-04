@@ -20,10 +20,15 @@ public struct OneSatScanner: AssetScanner {
     /// Maximum rows per scan. Reaching this bound is an explicit incomplete-scan error.
     private let limit: Int
 
+    /// The most a response may carry: a source transaction as large as `Sweep.sourceLimits` reads.
+    /// The download and the parse share one bound, so a source the parser would read is never
+    /// refused first by the transport.
+    public static let maximumResponseByteCount = Sweep.sourceLimits.maximumTransactionByteCount
+
     public init(
         baseURL: URL? = nil,
         network: BitcoinNetwork = .mainnet,
-        http: any HTTPGet = URLSessionHTTPGet(),
+        http: any HTTPGet = URLSessionHTTPGet(maximumResponseBytes: OneSatScanner.maximumResponseByteCount),
         limit: Int = 10_000
     ) {
         self.baseURL = baseURL ?? OneSatAPI.baseURL(for: network)
@@ -136,8 +141,8 @@ public struct OneSatScanner: AssetScanner {
                 )
                 throw AssetScannerError.unreadableResponse
             }
-            let transaction = try Transaction(bytes: body, limits: Sweep.defaultLimits)
-            guard try transaction.transactionID(limits: Sweep.defaultLimits).displayHex == txid else {
+            let transaction = try Transaction(bytes: body, limits: Sweep.sourceLimits)
+            guard try transaction.transactionID(limits: Sweep.sourceLimits).displayHex == txid else {
                 OneSatLog.error(
                     "OneSatScanner.scan: the 1Sat indexer's source transaction for \(txid) hashes to another txid",
                     category: "OneSatSweep"
