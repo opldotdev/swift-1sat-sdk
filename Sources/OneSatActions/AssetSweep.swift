@@ -223,6 +223,27 @@ public enum AssetSweep {
         }
     }
 
+    /// Splits BSV funding outputs into batches of at most `size`, each led by the largest output
+    /// still left and filled with the smallest. A batch of only tiny outputs cannot pay its own
+    /// network fee, and a failed batch stops the class, so the tiny ones ride with larger ones
+    /// instead of all landing in one batch. A batch that still cannot pay (only dust is left) comes
+    /// last. Equal values keep their order, so a uniform list splits like ``batches(_:size:)``.
+    static func fundingBatches(_ outputs: [ScannedOutput], size: Int = batchSize) -> [[ScannedOutput]] {
+        precondition(size > 0, "batch size must be positive")
+        var rest = outputs.enumerated().sorted {
+            ($0.element.satoshis, $0.offset) < ($1.element.satoshis, $1.offset)
+        }
+        var result: [[ScannedOutput]] = []
+        while !rest.isEmpty {
+            var taken = [rest.removeLast()]
+            let fill = Swift.min(size - 1, rest.count)
+            taken += rest.prefix(fill)
+            rest.removeFirst(fill)
+            result.append(taken.sorted { $0.offset < $1.offset }.map(\.element))
+        }
+        return result
+    }
+
     /// Transfers each 1-sat inscription to a P1SAT address keyed by its outpoint.
     public static func ordinals(
         _ ctx: OneSatContext,

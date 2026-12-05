@@ -204,6 +204,153 @@ final class LegacySweepRunnerTests: XCTestCase {
         XCTAssertEqual(report.sweptSatoshis, 5_000)
     }
 
+    // MARK: - BSV in batches, recorded as they go
+
+    /// 6,135 outputs became one action whose proof graph held 6,112 source transactions, read one
+    /// at a time. They now go in batches of 25, each recorded when it goes out.
+    func test_manyFundingOutputsGoInBatchesOf25AndEachIsRecorded() async throws {
+        let recorder = Recorder()
+        let input = try keyInput((0..<60).map { out(UInt32($0), sats: 500) })
+        let moved = MovedLog()
+        var steps = steps(recorder)
+        steps.moved = { sweepClass, outpoints, txid in await moved.add(sweepClass, outpoints, txid) }
+        let report = try await LegacySweepRunner.run(input, steps: steps)
+        let calls = await recorder.calls
+        XCTAssertEqual(calls.filter { $0.step == "bsv" }.map(\.count), [25, 25, 10])
+        XCTAssertEqual(calls.filter { $0.step == "beef" }.map(\.count), [25, 25, 10])
+        XCTAssertEqual(report.bsvTxids, ["bsv-1", "bsv-2", "bsv-3"])
+        XCTAssertEqual(report.sweptSatoshis, 60 * 500)
+        XCTAssertTrue(report.leftovers.isEmpty)
+        let entries = await moved.entries
+        XCTAssertEqual(entries.map(\.txid), ["bsv-1", "bsv-2", "bsv-3"])
+        XCTAssertEqual(entries.map(\.count), [25, 25, 10])
+    }
+
+    func test_oneBatchOfFundingKeepsTheOldLabel() async throws {
+        let stages = StageLog()
+        var steps = steps(Recorder())
+        steps.progress = { await stages.append($0) }
+        _ = try await LegacySweepRunner.run(try keyInput([out(0, sats: 5_000)]), steps: steps)
+        let labels = await stages.stages.map(\.label)
+        XCTAssertEqual(labels, ["BSV"])
+    }
+
+    func test_aFailedFundingBatchStopsTheClassAndKeepsTheBatchesBeforeIt() async throws {
+        let recorder = Recorder()
+        let input = try keyInput((0..<60).map { out(UInt32($0), sats: 500) })
+        var steps = steps(recorder)
+        steps.fundBsv = { inputs, _ in
+            let n = await recorder.record("bsv", inputs.map(\.outpoint))
+            return n == 2 ? ActionResult.failure("storage said no") : ActionResult(txid: "bsv-\(n)")
+        }
+        let report = try await LegacySweepRunner.run(input, steps: steps)
+        XCTAssertEqual(report.bsvTxids, ["bsv-1"])
+        XCTAssertEqual(report.failures.map(\.label), ["BSV batch 2/3"])
+        XCTAssertEqual(report.sweptOutpoints.count, 25)
+        XCTAssertEqual(report.leftovers.filter { $0.reason == .stepFailed }.count, 25)
+        XCTAssertEqual(report.leftovers.filter { $0.reason == .notAttempted }.count, 10)
+    }
+
+    /// A cancelled run (the screen locked, the app was replaced) is a stop that says what it did,
+    /// not a failed step whose reason is lost.
+    func test_aCancelledStepStopsTheRunInsteadOfFailingIt() async throws {
+        let recorder = Recorder()
+        let input = try keyInput((0..<60).map { out(UInt32($0), sats: 500) })
+        var steps = steps(recorder)
+        steps.fundBsv = { inputs, _ in
+            let n = await recorder.record("bsv", inputs.map(\.outpoint))
+            if n == 2 { return ActionResult.failure(describing: CancellationError()) }
+            return ActionResult(txid: "bsv-\(n)")
+        }
+        let task = Task { () -> LegacySweepRunner.Report in
+            var stepsInTask = steps
+            let inner = stepsInTask.fundBsv
+            stepsInTask.fundBsv = { inputs, beef in
+                let result = await inner(inputs, beef)
+                if result.error != nil { withUnsafeCurrentTask { $0?.cancel() } }
+                return result
+            }
+            return try await LegacySweepRunner.run(input, steps: stepsInTask)
+        }
+        do {
+            _ = try await task.value
+            XCTFail("a cancelled run must stop")
+        } catch let interrupted as LegacySweepRunner.Interrupted {
+            XCTAssertEqual(interrupted.report.bsvTxids, ["bsv-1"])
+            XCTAssertTrue(interrupted.report.failures.isEmpty, "a stop is not a failed step")
+            XCTAssertEqual(interrupted.report.leftovers.filter { $0.reason == .notAttempted }.count, 35)
+        }
+    }
+
+    /// Cancelling after a batch went out must not start the next one.
+    func test_cancellingBetweenBatchesNeverBroadcastsTheNext() async throws {
+        let recorder = Recorder()
+        let input = try keyInput((0..<60).map { out(UInt32($0), sats: 500) })
+        var steps = steps(recorder)
+        steps.fundBsv = { inputs, _ in
+            let n = await recorder.record("bsv", inputs.map(\.outpoint))
+            withUnsafeCurrentTask { $0?.cancel() }
+            return ActionResult(txid: "bsv-\(n)")
+        }
+        let final = steps
+        do {
+            _ = try await Task { try await LegacySweepRunner.run(input, steps: final) }.value
+            XCTFail("a cancelled run must stop")
+        } catch let interrupted as LegacySweepRunner.Interrupted {
+            let calls = await recorder.calls
+            XCTAssertEqual(calls.filter { $0.step == "bsv" }.count, 1, "no second broadcast after the cancel")
+            XCTAssertEqual(interrupted.report.bsvTxids, ["bsv-1"])
+            XCTAssertEqual(interrupted.report.sweptOutpoints.count, 25)
+            XCTAssertEqual(interrupted.report.leftovers.filter { $0.reason == .notAttempted }.count, 35)
+            XCTAssertTrue(interrupted.underlying is CancellationError)
+        }
+    }
+
+    /// A cancel that races a broadcast: the action returns its txid with an error. The txid is
+    /// kept and the batch's inputs are unconfirmed, not "not attempted".
+    func test_aCancelRacingABroadcastKeepsTheTxidAndMarksInputsUnconfirmed() async throws {
+        let recorder = Recorder()
+        let input = try keyInput((0..<30).map { out(UInt32($0), sats: 500) })
+        var steps = steps(recorder)
+        steps.fundBsv = { inputs, _ in
+            let n = await recorder.record("bsv", inputs.map(\.outpoint))
+            withUnsafeCurrentTask { $0?.cancel() }
+            return ActionResult(txid: "bsv-\(n)", error: "cancelled while sending")
+        }
+        let final = steps
+        do {
+            _ = try await Task { try await LegacySweepRunner.run(input, steps: final) }.value
+            XCTFail("a cancelled run must stop")
+        } catch let interrupted as LegacySweepRunner.Interrupted {
+            XCTAssertEqual(interrupted.report.bsvTxids, ["bsv-1"])
+            XCTAssertEqual(interrupted.report.leftovers.filter { $0.reason == .broadcastUnconfirmed }.count, 25)
+            XCTAssertEqual(interrupted.report.leftovers.filter { $0.reason == .notAttempted }.count, 5)
+            XCTAssertTrue(interrupted.report.sweptOutpoints.isEmpty)
+        }
+    }
+
+    /// 25 two-sat outputs then one large: at 20 sat/kB a batch of only the small ones cannot pay
+    /// its own fee, so they ride with the large one.
+    func test_tinyFundingOutputsRideWithALargeOneSoEveryBatchPaysItsFee() async throws {
+        let recorder = Recorder()
+        var outputs = (0..<25).map { out(UInt32($0), sats: 2) }
+        outputs.append(out(25, sats: 1_000_000))
+        let input = try keyInput(outputs)
+        var steps = steps(recorder)
+        steps.fundBsv = { inputs, _ in
+            let n = await recorder.record("bsv", inputs.map(\.outpoint))
+            let fee = (10 + 148 * UInt64(inputs.count) + 68) * 20 / 1000 + 1
+            let total = inputs.reduce(UInt64(0)) { $0 + $1.satoshis }
+            return total < fee ? ActionResult.failure("insufficient-funds") : ActionResult(txid: "bsv-\(n)")
+        }
+        let report = try await LegacySweepRunner.run(input, steps: steps)
+        let calls = await recorder.calls.filter { $0.step == "bsv" }
+        XCTAssertTrue(calls.allSatisfy { $0.count <= 25 })
+        XCTAssertTrue(calls[0].outpoints.contains { $0.hasSuffix(".25") }, "the first batch carries the large output")
+        XCTAssertEqual(report.sweptOutpoints.count, 25, "only a lone two-sat output cannot pay its way")
+        XCTAssertEqual(report.leftovers.count, 1)
+    }
+
     // MARK: - Interruption
 
     func test_aFailedCheckpointStopsTheRunWithTheReportSoFar() async throws {
@@ -402,6 +549,14 @@ final class LegacySweepRunnerTests: XCTestCase {
                 )
             }
         )
+    }
+}
+
+private actor MovedLog {
+    struct Entry { let txid: String; let count: Int }
+    private(set) var entries: [Entry] = []
+    func add(_ sweepClass: LegacySweepRunner.SweepClass, _ outpoints: [String], _ txid: String) {
+        entries.append(Entry(txid: txid, count: outpoints.count))
     }
 }
 

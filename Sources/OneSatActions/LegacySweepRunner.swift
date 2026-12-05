@@ -218,6 +218,10 @@ public enum LegacySweepRunner {
         public var checkpoint: @Sendable () throws -> Void
         /// Called as each step starts, before its BEEF is read.
         public var progress: @Sendable (_ stage: Stage) async -> Void
+        /// Called after each transaction a step broadcast, with the `txid.vout` outpoints it spent,
+        /// so a caller can record them before the next step starts and a retry continues after
+        /// the last one that went out (`sweeper.ts` `completed`).
+        public var moved: @Sendable (_ sweepClass: SweepClass, _ outpoints: [String], _ txid: String) async -> Void
 
         public init(
             beef: @escaping @Sendable (_ outpoints: [String]) async throws -> BEEF,
@@ -228,8 +232,10 @@ public enum LegacySweepRunner {
                 _ tokenID: String, _ inputs: [AssetSweep.TokenInput], _ beef: BEEF, _ symbol: String?
             ) async throws -> AssetSweep.SweepBsv21Result,
             checkpoint: @escaping @Sendable () throws -> Void = {},
-            progress: @escaping @Sendable (_ stage: Stage) async -> Void = { _ in }
+            progress: @escaping @Sendable (_ stage: Stage) async -> Void = { _ in },
+            moved: @escaping @Sendable (_ sweepClass: SweepClass, _ outpoints: [String], _ txid: String) async -> Void = { _, _, _ in }
         ) {
+            self.moved = moved
             self.beef = beef
             self.fundBsv = fundBsv
             self.moveOrdinals = moveOrdinals
@@ -480,42 +486,94 @@ public enum LegacySweepRunner {
         planned += plan.bsv21.flatMap { $0.outputs.map { (.bsv21, ref($0.output)) } }
         let allPlanned = planned
 
+        /// What the run did before `error` stopped it; everything it never reached, and the step
+        /// that was running, is listed as not attempted.
+        func interruption(_ error: any Error) -> Interrupted {
+            var partial = report
+            let accounted = Set(partial.sweptOutpoints).union(partial.leftovers.map(\.outpoint))
+            partial.leftovers += allPlanned.filter { !accounted.contains($0.1) }.map {
+                Leftover(sweepClass: $0.0, outpoint: $0.1, reason: .notAttempted)
+            }
+            return Interrupted(report: partial, underlying: error)
+        }
+
+        /// A cancelled task never starts the next batch (`sweeper.ts` checks its abort signal before
+        /// each one). What already went out stays in the report.
+        func stopIfCancelled() throws {
+            if Task.isCancelled { throw interruption(CancellationError()) }
+        }
+
         func checkpoint() throws {
+            try stopIfCancelled()
             do {
                 try steps.checkpoint()
             } catch {
-                var partial = report
-                let accounted = Set(partial.sweptOutpoints).union(partial.leftovers.map(\.outpoint))
-                partial.leftovers += allPlanned.filter { !accounted.contains($0.1) }.map {
-                    Leftover(sweepClass: $0.0, outpoint: $0.1, reason: .notAttempted)
-                }
-                throw Interrupted(report: partial, underlying: error)
+                throw interruption(error)
             }
         }
 
-        // BSV (`sweepFundingStep`): one action for every funding output.
+        /// A cancelled task (the screen locked, the app was replaced, the sheet was closed) is a
+        /// stop, not a failure of the step it cut short: the step's outcome is unknown, so it is
+        /// reported as not attempted and the run says why it stopped.
+        func isStop(_ error: any Error) -> Bool {
+            Task.isCancelled || error is CancellationError
+        }
+
+        /// The stop for `error` raised by a step of `sweepClass` over `refs`. If the wallet action
+        /// broadcast a transaction and reported an error with its txid (cancellation raced the
+        /// broadcast), the txid is kept and those inputs are `broadcastUnconfirmed`, never
+        /// `notAttempted`: they may well be spent.
+        func stopped(_ error: any Error, _ sweepClass: SweepClass, _ refs: [OutputRef]) -> Interrupted {
+            if let step = error as? StepError, let txid = step.txid {
+                keep(txid, sweepClass, in: &report)
+                let accounted = Set(report.sweptOutpoints).union(report.leftovers.map(\.outpoint))
+                report.leftovers += refs.filter { !accounted.contains($0) }.map {
+                    Leftover(sweepClass: sweepClass, outpoint: $0, reason: .broadcastUnconfirmed)
+                }
+            }
+            return interruption(Task.isCancelled ? CancellationError() : error)
+        }
+
+        // BSV (`sweepFundingStep` takes every funding output in one action, which the TS SDK can do
+        // because its wallet is in the same process). Here each action is a request to remote
+        // storage, with a proof graph read for every source transaction, so thousands of outputs
+        // go in batches of `AssetSweep.batchSize`, as ordinals do: each step is quick, shows its
+        // place, is recorded when it goes out, and a failed batch stops the class.
         if !plan.funding.isEmpty {
-            let refs = plan.funding.map(ref)
-            await steps.progress(Stage(sweepClass: .bsv, label: "BSV", outputs: refs.count))
-            do {
-                let beef = try await steps.beef(plan.funding.map(outpoint))
-                try checkpoint()
-                let inputs = plan.funding.map {
-                    AssetSweep.FundingInput(
-                        outpoint: outpoint($0), satoshis: $0.satoshis, lockingScript: $0.lockingScript, key: input.key
-                    )
+            let batches = AssetSweep.fundingBatches(plan.funding)
+            for (index, batch) in batches.enumerated() {
+                let label = batches.count == 1 ? "BSV" : "BSV batch \(index + 1)/\(batches.count)"
+                let refs = batch.map(ref)
+                try stopIfCancelled()
+                await steps.progress(Stage(sweepClass: .bsv, label: label, outputs: refs.count))
+                do {
+                    let beef = try await steps.beef(batch.map(outpoint))
+                    try checkpoint()
+                    let inputs = batch.map {
+                        AssetSweep.FundingInput(
+                            outpoint: outpoint($0), satoshis: $0.satoshis, lockingScript: $0.lockingScript, key: input.key
+                        )
+                    }
+                    let txid = try transactionID(await steps.fundBsv(inputs, beef))
+                    report.bsvTxids.append(txid)
+                    record(swept: refs, of: batch, in: &report)
+                    for output in batch {
+                        let (sum, overflow) = report.sweptSatoshis.addingReportingOverflow(output.satoshis)
+                        report.sweptSatoshis = overflow ? .max : sum
+                    }
+                    await steps.moved(.bsv, batch.map(outpoint), txid)
+                } catch let interrupted as Interrupted {
+                    throw interrupted
+                } catch {
+                    if isStop(error) { throw stopped(error, .bsv, refs) }
+                    fail(.bsv, label: label, error: error, outpoints: refs, in: &report)
+                    for later in batches[(index + 1)...] {
+                        report.leftovers += later.map {
+                            Leftover(sweepClass: .bsv, outpoint: ref($0), reason: .notAttempted)
+                        }
+                    }
+                    break
                 }
-                let txid = try transactionID(await steps.fundBsv(inputs, beef))
-                report.bsvTxids.append(txid)
-                record(swept: refs, of: plan.funding, in: &report)
-                for output in plan.funding {
-                    let (sum, overflow) = report.sweptSatoshis.addingReportingOverflow(output.satoshis)
-                    report.sweptSatoshis = overflow ? .max : sum
-                }
-            } catch let interrupted as Interrupted {
-                throw interrupted
-            } catch {
-                fail(.bsv, label: "BSV", error: error, outpoints: refs, in: &report)
             }
         }
 
@@ -527,6 +585,7 @@ public enum LegacySweepRunner {
             for (index, batch) in batches.enumerated() {
                 let label = batches.count == 1 ? name : "\(name) batch \(index + 1)/\(batches.count)"
                 let refs = batch.map(ref)
+                try stopIfCancelled()
                 await steps.progress(Stage(sweepClass: sweepClass, label: label, outputs: refs.count))
                 do {
                     let beef = try await steps.beef(batch.map(outpoint))
@@ -535,9 +594,11 @@ public enum LegacySweepRunner {
                     let txid = try transactionID(await steps.moveOrdinals(inputs, beef))
                     keep(txid, sweepClass, in: &report)
                     record(swept: refs, of: batch, in: &report)
+                    await steps.moved(sweepClass, batch.map(outpoint), txid)
                 } catch let interrupted as Interrupted {
                     throw interrupted
                 } catch {
+                    if isStop(error) { throw stopped(error, sweepClass, refs) }
                     fail(sweepClass, label: label, error: error, outpoints: refs, in: &report)
                     for later in batches[(index + 1)...] {
                         report.leftovers += later.map {
@@ -553,6 +614,7 @@ public enum LegacySweepRunner {
         for group in plan.bsv20 {
             for batch in AssetSweep.listedBatches(group.outputs, events: { $0.output.events }) {
                 let refs = batch.map { ref($0.output) }
+                try stopIfCancelled()
                 await steps.progress(Stage(sweepClass: .bsv20, label: "BSV-20 \(group.tokenID)", outputs: refs.count))
                 do {
                     let beef = try await steps.beef(batch.map { outpoint($0.output) })
@@ -562,9 +624,11 @@ public enum LegacySweepRunner {
                     )
                     report.bsv20Txids.append(txid)
                     record(swept: refs, of: batch.map(\.output), in: &report)
+                    await steps.moved(.bsv20, batch.map { outpoint($0.output) }, txid)
                 } catch let interrupted as Interrupted {
                     throw interrupted
                 } catch {
+                    if isStop(error) { throw stopped(error, .bsv20, refs) }
                     fail(.bsv20, label: "BSV-20 \(group.tokenID)", error: error, outpoints: refs, in: &report)
                 }
             }
@@ -576,6 +640,7 @@ public enum LegacySweepRunner {
             let name = group.symbol ?? String(group.tokenID.prefix(8))
             for batch in AssetSweep.listedBatches(group.outputs, events: { $0.output.events }) {
                 let refs = batch.map { ref($0.output) }
+                try stopIfCancelled()
                 await steps.progress(Stage(sweepClass: .bsv21, label: "BSV-21 \(name)", outputs: refs.count))
                 do {
                     let beef = try await steps.beef(batch.map { outpoint($0.output) })
@@ -589,12 +654,14 @@ public enum LegacySweepRunner {
                     let spent = Set(moved.spentOutpoints ?? [])
                     let sweptItems = batch.filter { spent.contains(outpoint($0.output)) }
                     record(swept: sweptItems.map { ref($0.output) }, of: sweptItems.map(\.output), in: &report)
+                    await steps.moved(.bsv21, sweptItems.map { outpoint($0.output) }, txid)
                     for item in batch where !spent.contains(outpoint(item.output)) {
                         report.leftovers.append(Leftover(sweepClass: .bsv21, outpoint: ref(item.output), reason: .notValidOnOverlay))
                     }
                 } catch let interrupted as Interrupted {
                     throw interrupted
                 } catch {
+                    if isStop(error) { throw stopped(error, .bsv21, refs) }
                     fail(.bsv21, label: "BSV-21 \(name)", error: error, outpoints: refs, in: &report)
                 }
             }
