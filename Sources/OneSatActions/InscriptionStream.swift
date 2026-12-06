@@ -49,7 +49,7 @@ extension Inscriptions {
 
     /// Builds every chunk of a stream inscription.
     ///
-    /// As in TS, a stream needs an explicit chunk size of at least 1, cannot be SIGMA signed,
+    /// As in TS, a stream needs a chunk size of at least 1, cannot be SIGMA signed,
     /// and is not bound by `maxInscriptionBytes`, since no one transaction carries all of it.
     /// Each chunk spends the one before it with the wallet's key, so the destination must be
     /// one the wallet derives for itself: a bare address or locking script, or another
@@ -67,9 +67,6 @@ extension Inscriptions {
         }
         if request.contentType.isEmpty || request.contentType.utf8.count > 255 {
             throw OneSatActionError.inscriptionContentTypeInvalid
-        }
-        if request.content.isEmpty {
-            throw OneSatActionError.inscriptionContentEmpty
         }
         let resolved = try ResolveDestination.resolve(
             identity: identity,

@@ -103,7 +103,7 @@ final class InscriptionStreamTests: XCTestCase {
             }
         }
         XCTAssertEqual(
-            error(Inscriptions.Request(content: content, contentType: "text/plain", stream: true)),
+            error(Inscriptions.Request(content: content, contentType: "text/plain", signWithBAP: true, stream: true)),
             .streamingWithSigmaNotSupported
         )
         XCTAssertEqual(
@@ -125,10 +125,12 @@ final class InscriptionStreamTests: XCTestCase {
             )),
             .streamingRequiresDerivedDestination
         )
-        XCTAssertEqual(
-            error(Inscriptions.Request(content: [], contentType: "text/plain", signWithBAP: false, stream: true)),
-            .inscriptionContentEmpty
-        )
+        // As in TS, a stream left to its defaults is unsigned, and empty content is one empty
+        // origin chunk.
+        XCTAssertNil(error(Inscriptions.Request(content: content, contentType: "text/plain", stream: true)))
+        XCTAssertNil(error(Inscriptions.Request(content: [], contentType: "text/plain", stream: true)))
+        XCTAssertFalse(Inscriptions.Request(content: content, contentType: "text/plain", stream: true).signWithBAP)
+        XCTAssertTrue(Inscriptions.Request(content: content, contentType: "text/plain").signWithBAP)
     }
 
     func test_streamIsNotBoundByTheSingleTransactionCap() throws {
@@ -172,13 +174,13 @@ final class InscriptionStreamTests: XCTestCase {
             "Stream origin inscription", "Stream chunk 1/2", "Stream chunk 2/2",
         ])
         // Every chunk is held; the last sends the chain with it.
-        XCTAssertEqual(creates.map { $0.options["noSend"] as? Bool }, [true, true, true])
+        XCTAssertEqual(creates.map(\.noSend), [true, true, true])
         XCTAssertEqual(creates[0].inputs, [])
         XCTAssertEqual(creates[1].inputs, ["\(txids[0]).0"])
         XCTAssertEqual(creates[2].inputs, ["\(txids[1]).0"])
         XCTAssertEqual(creates[1].knownTxids, [txids[0]])
         XCTAssertEqual(creates[2].knownTxids, [txids[0], txids[1]])
-        XCTAssertEqual(creates[1].options["trustSelf"] as? String, "known")
+        XCTAssertEqual(creates[1].trustSelf, "known")
         XCTAssertEqual(creates[1].sendWith, [])
         XCTAssertEqual(creates[2].sendWith, [txids[0], txids[1]])
         // Each chunk is funded from the change of the one before, and only change no chunk
@@ -221,7 +223,7 @@ final class InscriptionStreamTests: XCTestCase {
         XCTAssertEqual(result.txids, [try XCTUnwrap(result.txid)])
         let creates = await transport.creates
         XCTAssertEqual(creates.count, 1)
-        XCTAssertNotEqual(creates[0].options["noSend"] as? Bool, true)
+        XCTAssertNotEqual(creates[0].noSend, true)
         let sha = Hex.encode(BSVHashing.sha256([1, 2, 3]).bytes)
         XCTAssertEqual(
             Array(creates[0].tags.prefix(4)),
@@ -263,9 +265,10 @@ final class InscriptionStreamTests: XCTestCase {
     }
 }
 
-private struct StreamCreate {
+private struct StreamCreate: Sendable {
     let description: String
-    let options: [String: Any]
+    let noSend: Bool?
+    let trustSelf: String?
     let inputs: [String]
     let tags: [String]
     let knownTxids: [String]
@@ -357,7 +360,8 @@ private actor StreamTransport: AuthenticatedTransport {
         }
         return StreamCreate(
             description: args["description"] as? String ?? "",
-            options: options,
+            noSend: options["noSend"] as? Bool,
+            trustSelf: options["trustSelf"] as? String,
             inputs: (args["inputs"] as? [[String: Any]] ?? []).compactMap { storageOutpoint($0["outpoint"]) },
             tags: ((args["outputs"] as? [[String: Any]])?.first?["tags"] as? [String]) ?? [],
             knownTxids: options["knownTxids"] as? [String] ?? [],

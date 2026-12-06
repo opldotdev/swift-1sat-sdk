@@ -14,7 +14,9 @@ public enum Inscriptions {
         public let contentType: String
         public let map: [(String, String)]
         public let destination: Destination?
-        /// When true, the inscription is signed with the current BAP identity (SIGMA).
+        /// When true, the inscription is signed with the current BAP identity (SIGMA). Left out,
+        /// it is true unless the request streams, since a stream cannot be SIGMA signed, so
+        /// `stream: true` alone streams as it does in TS.
         public let signWithBAP: Bool
         /// `stream`: inscribe as an OrdFS multi-transaction stream in chunks of
         /// `OneSatConstants.defaultStreamChunkSize`.
@@ -31,7 +33,7 @@ public enum Inscriptions {
             contentType: String,
             map: [(String, String)] = [],
             destination: Destination? = nil,
-            signWithBAP: Bool = true,
+            signWithBAP: Bool? = nil,
             stream: Bool = false,
             streamChunkSize: Int? = nil
         ) {
@@ -39,7 +41,7 @@ public enum Inscriptions {
             self.contentType = contentType
             self.map = map
             self.destination = destination
-            self.signWithBAP = signWithBAP
+            self.signWithBAP = signWithBAP ?? !(stream || streamChunkSize != nil)
             self.stream = stream
             self.streamChunkSize = streamChunkSize
         }
@@ -49,7 +51,7 @@ public enum Inscriptions {
             contentType: String,
             map: [(String, String)] = [],
             destination: Destination? = nil,
-            signWithBAP: Bool = true,
+            signWithBAP: Bool? = nil,
             stream: Bool = false,
             streamChunkSize: Int? = nil
         ) throws {
@@ -57,7 +59,7 @@ public enum Inscriptions {
             self.contentType = contentType
             self.map = map
             self.destination = destination
-            self.signWithBAP = signWithBAP
+            self.signWithBAP = signWithBAP ?? !(stream || streamChunkSize != nil)
             self.stream = stream
             self.streamChunkSize = streamChunkSize
         }
