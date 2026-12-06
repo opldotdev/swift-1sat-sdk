@@ -7,9 +7,17 @@ public enum OneSatActionError: Error, Equatable, Sendable {
     case cannotTransferBsv20(outpoint: String)
     case missingPayAddress
     case invalidPrice
+    /// The collections' size error (`collections/index.ts`).
     case inscriptionTooLarge(bytes: Int)
+    /// `inscribe`'s size error, which points at streaming (`inscriptions/index.ts`).
+    case inscriptionTooLargeWithoutStreaming(bytes: Int)
     case inscriptionContentTypeInvalid
     case inscriptionContentEmpty
+    case invalidStreamChunkSize
+    case streamingWithSigmaNotSupported
+    case streamingRequiresDerivedDestination
+    case streamOriginNoTxid
+    case streamChunkNoTxid(index: Int)
     case noRecipients
     case amountMustBePositive
     case recipientMissingDestination
@@ -112,6 +120,13 @@ public enum OneSatActionError: Error, Equatable, Sendable {
             self = .invalidRef(ref: ref)
         } else if let id = Self.suffix(of: message, after: "Invalid collectionId format: ") {
             self = .invalidCollectionIdFormat(id: id)
+        } else if let text = Self.suffix(of: message, after: "chunk-"),
+                  text.hasSuffix("-no-txid"), let index = Int(text.dropLast("-no-txid".count)) {
+            self = .streamChunkNoTxid(index: index)
+        } else if let rest = Self.suffix(of: message, after: "Inscription data too large: "),
+                  let parts = Self.split(rest, " bytes (max ", end: Self.inscriptionTooLargeTail),
+                  parts.1 == String(OneSatConstants.maxInscriptionBytes), let bytes = Int(parts.0) {
+            self = .inscriptionTooLargeWithoutStreaming(bytes: bytes)
         } else if let rest = Self.suffix(of: message, after: "Inscription data too large: "),
                   let parts = Self.split(rest, " bytes (max ", end: ")"),
                   parts.1 == String(OneSatConstants.maxInscriptionBytes), let bytes = Int(parts.0) {
@@ -124,12 +139,18 @@ public enum OneSatActionError: Error, Equatable, Sendable {
         }
     }
 
+    /// What `inscribe`'s size error adds after the maximum, closing its bracket.
+    private static let inscriptionTooLargeTail =
+        " without streaming). Pass stream: true (1 MiB chunks) or streamChunkSize."
+
     private static let bsv20TransferTail = " through ordinal transfer — use BSV-21 transfer instead"
 
     /// Every case without a payload, plus front funding with no reason.
     private static let fixedCases: [OneSatActionError] = [
         .noTransfers, .mustProvideCounterpartyOrAddress, .missingPayAddress, .invalidPrice,
-        .inscriptionContentTypeInvalid, .inscriptionContentEmpty, .noRecipients, .amountMustBePositive,
+        .inscriptionContentTypeInvalid, .inscriptionContentEmpty, .invalidStreamChunkSize,
+        .streamingWithSigmaNotSupported, .streamingRequiresDerivedDestination, .streamOriginNoTxid,
+        .noRecipients, .amountMustBePositive,
         .recipientMissingDestination, .servicesRequired, .tokenNotActive, .overlayValidationFailed,
         .insufficientTokens, .insufficientValidTokens, .tokensQueued, .tokenNotFound, .unvalidatedInputs,
         .fundingNotNeeded, .fundingSubmitFailed, .noBeefAvailable, .noLockRequests, .invalidSatoshis,
@@ -177,10 +198,22 @@ public enum OneSatActionError: Error, Equatable, Sendable {
             return "invalid-price"
         case .inscriptionTooLarge(let bytes):
             return "Inscription data too large: \(bytes) bytes (max \(OneSatConstants.maxInscriptionBytes))"
+        case .inscriptionTooLargeWithoutStreaming(let bytes):
+            return "Inscription data too large: \(bytes) bytes (max \(OneSatConstants.maxInscriptionBytes)\(Self.inscriptionTooLargeTail)"
         case .inscriptionContentTypeInvalid:
             return "inscription-content-type-invalid"
         case .inscriptionContentEmpty:
             return "inscription-content-empty"
+        case .invalidStreamChunkSize:
+            return "invalid-stream-chunk-size"
+        case .streamingWithSigmaNotSupported:
+            return "streaming-with-sigma-not-supported"
+        case .streamingRequiresDerivedDestination:
+            return "streaming-requires-derived-destination"
+        case .streamOriginNoTxid:
+            return "origin-no-txid"
+        case .streamChunkNoTxid(let index):
+            return "chunk-\(index)-no-txid"
         case .noRecipients:
             return "no-recipients"
         case .amountMustBePositive:
@@ -320,6 +353,9 @@ public struct ActionResult: Equatable, Sendable {
     /// failed, or "no transaction to submit" when the action's Atomic BEEF could not be built.
     /// The transaction is on chain either way; the overlay may still find it later.
     public let submitError: String?
+    /// Every transaction of a multi-transaction action in order, such as the chain of an OrdFS
+    /// stream inscription (`txids` in TS). Nil for a one-transaction action.
+    public let txids: [String]?
 
     public init(
         txid: String? = nil,
@@ -328,7 +364,8 @@ public struct ActionResult: Equatable, Sendable {
         error: String? = nil,
         noSendChange: [String]? = nil,
         diagnostic: String? = nil,
-        submitError: String? = nil
+        submitError: String? = nil,
+        txids: [String]? = nil
     ) {
         self.txid = txid
         self.tx = tx
@@ -337,12 +374,13 @@ public struct ActionResult: Equatable, Sendable {
         self.noSendChange = noSendChange
         self.diagnostic = diagnostic
         self.submitError = submitError
+        self.txids = txids
     }
 
     public static func == (lhs: ActionResult, rhs: ActionResult) -> Bool {
         lhs.txid == rhs.txid && lhs.tx == rhs.tx && lhs.actionId == rhs.actionId
             && lhs.error == rhs.error && lhs.noSendChange == rhs.noSendChange
-            && lhs.submitError == rhs.submitError
+            && lhs.submitError == rhs.submitError && lhs.txids == rhs.txids
     }
 
     /// Submits a successful action's transaction with `submit`, recording in `submitError` why

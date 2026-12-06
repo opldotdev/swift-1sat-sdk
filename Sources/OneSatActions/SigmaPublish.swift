@@ -123,7 +123,7 @@ enum SigmaPublish {
             if batched {
                 await batch.abort(ctx.auth)
             } else if let txid = anchor.txid {
-                await abortHeldAnchor(ctx, txid: txid)
+                await TrackedAction.abortHeld(ctx, txid: txid)
             }
         }
         guard let anchorTxid = anchor.txid, let anchorTx = anchor.tx else {
@@ -153,13 +153,6 @@ enum SigmaPublish {
         // A rejected broadcast already handed the anchor to the network with the publish.
         if let error = result.error, !error.hasPrefix("broadcast-") { await release() }
         return result
-    }
-
-    /// Aborts an anchor storage holds as nosend. Best effort: storage refuses one it has sent.
-    private static func abortHeldAnchor(_ ctx: OneSatContext, txid: String) async {
-        guard let reference = Data(base64Encoded: txid) else { return }
-        guard let data = try? WalletBase64Data(Array(reference)) else { return }
-        _ = try? await ctx.storage.abortAction(ctx.auth, WalletAbortActionRequest(reference: data))
     }
 
     /// The publish: spends the anchor at input 0, funded first from the anchor's change.
