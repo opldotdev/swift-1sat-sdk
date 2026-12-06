@@ -51,7 +51,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/opldotdev/swift-sdk.git",
       "state" : {
-        "revision" : "9a191f5f3979fcc60d9fd440b284f714ae26dab3"
+        "revision" : "d9fece6ab572539cb3d893049e7db8c0c7288680"
       }
     },
     {
@@ -68,7 +68,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/opldotdev/swift-wallet-toolbox.git",
       "state" : {
-        "revision" : "572705202e82858a9ab39ad7bfc9da698f639514"
+        "revision" : "b87cc405a2939adaacca4f9070e98fd4c06e6684"
       }
     }
   ],
