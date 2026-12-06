@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Sends testnet sats from a QA wallet to a testnet address.
 #
-#   scripts/qa-transfer.sh <testnet-address> <sats> [A|B|T]
+#   scripts/qa-transfer.sh <testnet-address> <sats> [A|B|T|S|C]
 #
 # The paying wallet is HMAC(ONESAT_QA_ROOT, "<ONESAT_QA_SET>/<role>"), role T by default.
 # ONESAT_QA_ROOT comes from the environment, or on macOS from the keychain item onesat-qa-root.
@@ -12,7 +12,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 if [[ $# -lt 2 || $# -gt 3 ]]; then
-	echo "usage: scripts/qa-transfer.sh <testnet-address> <sats> [A|B|T]" >&2
+	echo "usage: scripts/qa-transfer.sh <testnet-address> <sats> [A|B|T|S|C]" >&2
 	exit 64
 fi
 

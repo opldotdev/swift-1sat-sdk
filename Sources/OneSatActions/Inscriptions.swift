@@ -160,6 +160,17 @@ public enum Inscriptions {
         )
     }
 
+    /// The most one inscription transaction carrying `contentBytes` may pay the network: twice
+    /// the 100 sat/kB storage charges, over the content, plus 10,000 sats for the inputs, the
+    /// outputs and the rest of the script. A server asking several times the usual rate is
+    /// still refused.
+    public static func feeAllowance(contentBytes: Int) -> Int64 {
+        Int64(max(contentBytes, 0)) * feeAllowancePerKB / 1_000 + feeAllowanceBase
+    }
+
+    static let feeAllowancePerKB: Int64 = 200
+    static let feeAllowanceBase: Int64 = 10_000
+
     /// Inscribes `request`: one transaction, or an OrdFS stream when it asks for one
     /// (`wantsStream`).
     public static func inscribe(
@@ -167,6 +178,13 @@ public enum Inscriptions {
         _ request: Request,
         keyID: String? = nil
     ) async -> ActionResult {
+        // A transaction's fee grows with its size: one carrying a megabyte costs about 105,000
+        // sats at 100 sat/kB, past the context's flat cap. The cap follows the largest
+        // transaction this inscription makes instead.
+        let largest = request.wantsStream
+            ? min(request.content.count, max(request.streamChunkSize ?? OneSatConstants.defaultStreamChunkSize, 1))
+            : request.content.count
+        let ctx = ctx.allowingFee(feeAllowance(contentBytes: largest))
         if request.wantsStream {
             return await inscribeStream(ctx, request, keyID: keyID)
         }

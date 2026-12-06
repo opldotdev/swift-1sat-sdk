@@ -26,8 +26,9 @@ enum QAWallets {
     /// others up. S: the swap round trip alone, so the funding BEEF a swap sends the exchange
     /// carries only S's own unconfirmed ancestry, never A's ~180 KB inscriptions (an unconfirmed
     /// chain of them made the BEEF about 800 KB, and the exchange's validator ran out of fuel).
+    /// C: the multi-megabyte stream inscription alone, so its chunk chain and its fees stay off A.
     enum Role: String, CaseIterable, Sendable {
-        case A, B, T, S
+        case A, B, T, S, C
     }
 
     enum WalletSet: String, CaseIterable, Sendable {

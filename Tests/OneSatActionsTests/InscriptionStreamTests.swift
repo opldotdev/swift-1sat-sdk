@@ -181,8 +181,8 @@ final class InscriptionStreamTests: XCTestCase {
         XCTAssertEqual(creates[1].knownTxids, [txids[0]])
         XCTAssertEqual(creates[2].knownTxids, [txids[0], txids[1]])
         XCTAssertEqual(creates[1].trustSelf, "known")
-        XCTAssertEqual(creates[1].sendWith, [])
-        XCTAssertEqual(creates[2].sendWith, [txids[0], txids[1]])
+        // No chunk names the chain in its own sendWith: one send-only call sends it after.
+        XCTAssertEqual(creates.map(\.sendWith), [[], [], []])
         // Each chunk is funded from the change of the one before, and only change no chunk
         // has spent is offered.
         XCTAssertEqual(creates[1].noSendChange, ["\(txids[0]).1"])
@@ -192,7 +192,9 @@ final class InscriptionStreamTests: XCTestCase {
 
         let processes = await transport.processes
         XCTAssertEqual(processes.map(\.isNoSend), [true, true, true])
-        XCTAssertEqual(processes.map(\.sendWith), [[], [], [txids[0], txids[1]]])
+        XCTAssertEqual(processes.map(\.sendWith), [[], [], []])
+        let sends = await transport.sends
+        XCTAssertEqual(sends, [txids], "the whole chain, in order, in one send")
         let aborted = await transport.aborted
         XCTAssertEqual(aborted, [])
 
@@ -253,6 +255,79 @@ final class InscriptionStreamTests: XCTestCase {
         XCTAssertEqual(aborted, [txids[1], txids[0]])
     }
 
+    /// A 1 MB transaction costs about 105,000 sats at 100 sat/kB: past the context's flat
+    /// 100,000 cap, inside the allowance for its size.
+    func test_aMegabyteChunkMayPayAMegabytesFee() async throws {
+        let identity = try ActionVectors.identity()
+        let transport = StreamTransport(fundingSatoshis: 4_900 + 105_000)
+        let ctx = context(identity: identity, transport: transport)
+        let content = [UInt8](repeating: 0x41, count: 1_200_000)
+
+        let result = await Inscriptions.inscribe(
+            ctx,
+            Inscriptions.Request(
+                content: content,
+                contentType: "application/octet-stream",
+                signWithBAP: false,
+                streamChunkSize: 600_000
+            )
+        )
+        XCTAssertNil(result.error, result.error ?? "")
+        XCTAssertEqual(result.txids?.count, 2)
+    }
+
+    /// The same fee on a small inscription is still refused before anything is signed.
+    func test_aSmallInscriptionStillRefusesALargeFee() async throws {
+        let identity = try ActionVectors.identity()
+        let transport = StreamTransport(fundingSatoshis: 4_900 + 105_000)
+        let ctx = context(identity: identity, transport: transport)
+
+        let result = await Inscriptions.inscribe(
+            ctx,
+            Inscriptions.Request(
+                content: [UInt8](repeating: 0x41, count: 25),
+                contentType: "text/plain",
+                signWithBAP: false,
+                streamChunkSize: 10
+            )
+        )
+        let error = try XCTUnwrap(result.error)
+        XCTAssertTrue(error.contains("100000"), error)
+        let processes = await transport.processes
+        XCTAssertTrue(processes.isEmpty, "nothing was signed")
+    }
+
+    /// A chain storage fails to send is reported as a broadcast failure and not aborted: a
+    /// held chain can be sent again, and part of it may be out.
+    func test_aChainStorageFailsToSendIsReportedNotAborted() async throws {
+        let identity = try ActionVectors.identity()
+        let transport = StreamTransport(sendStatus: "failed")
+        let ctx = context(identity: identity, transport: transport)
+
+        let result = await Inscriptions.inscribe(
+            ctx,
+            Inscriptions.Request(
+                content: [UInt8](repeating: 0x41, count: 25),
+                contentType: "text/plain",
+                signWithBAP: false,
+                streamChunkSize: 10
+            )
+        )
+        XCTAssertEqual(result.error, "broadcast-failed")
+        XCTAssertEqual(result.txids?.count, 3)
+        let aborted = await transport.aborted
+        XCTAssertEqual(aborted, [])
+    }
+
+    func test_feeAllowanceFollowsTheLargestTransaction() {
+        XCTAssertEqual(Inscriptions.feeAllowance(contentBytes: 0), 10_000)
+        XCTAssertEqual(Inscriptions.feeAllowance(contentBytes: 1_048_576), 219_715)
+        let identity = try! ActionVectors.identity()
+        let ctx = context(identity: identity, transport: StreamTransport())
+        XCTAssertEqual(ctx.allowingFee(50_000).maximumFee, 100_000, "never lowered")
+        XCTAssertEqual(ctx.allowingFee(219_715).maximumFee, 219_715)
+    }
+
     private func context(identity: PrivateKey, transport: StreamTransport) -> OneSatContext {
         OneSatContext(
             identity: identity,
@@ -291,11 +366,20 @@ private actor StreamTransport: AuthenticatedTransport {
     private(set) var creates: [StreamCreate] = []
     private(set) var processes: [StreamProcess] = []
     private(set) var aborted: [String] = []
+    /// The chains a send-only processAction (`isNewTx` false) was asked to send.
+    private(set) var sends: [[String]] = []
     private var nextReference = 0
     private let failCreateAt: Int?
+    /// What each funding input holds. The change is 4,900, so the fee is this less about 4,900.
+    private let fundingSatoshis: Int
 
-    init(failCreateAt: Int? = nil) {
+    /// What a send-only processAction answers for each txid.
+    private let sendStatus: String
+
+    init(failCreateAt: Int? = nil, fundingSatoshis: Int = 5_000, sendStatus: String = "unproven") {
         self.failCreateAt = failCreateAt
+        self.fundingSatoshis = fundingSatoshis
+        self.sendStatus = sendStatus
     }
 
     func send(
@@ -318,13 +402,17 @@ private actor StreamTransport: AuthenticatedTransport {
             creates.append(try Self.capture(args))
             return try envelope(id: id, result: try createActionResult(args))
         case "processAction":
+            let sendWith = args["sendWith"] as? [String] ?? []
+            if args["isNewTx"] as? Bool == false {
+                sends.append(sendWith)
+                return try envelope(id: id, result: ["sendWithResults": sendWith.map { ["txid": $0, "status": sendStatus] }])
+            }
             let raw = try Self.bytes(args["rawTx"])
             processes.append(StreamProcess(
                 isNoSend: args["isNoSend"] as? Bool ?? false,
                 sendWith: args["sendWith"] as? [String] ?? [],
                 transaction: try Transaction(bytes: raw, limits: WalletTransactionLimits.standard)
             ))
-            let sendWith = args["sendWith"] as? [String] ?? []
             let txid = args["txid"] as? String ?? ""
             let rows = sendWith.isEmpty ? [] : (sendWith + [txid]).map { ["txid": $0, "status": "unproven"] }
             return try envelope(id: id, result: ["sendWithResults": rows])
@@ -408,7 +496,7 @@ private actor StreamTransport: AuthenticatedTransport {
             inputs.append([
                 "sourceTxid": String(parts[0]),
                 "sourceVout": Int(parts[1]) ?? 0,
-                "sourceSatoshis": 5_000,
+                "sourceSatoshis": fundingSatoshis,
                 "sourceLockingScript": "51",
                 "unlockingScriptLength": 108,
             ])
@@ -416,7 +504,7 @@ private actor StreamTransport: AuthenticatedTransport {
             let source = Transaction(
                 version: 1,
                 inputs: [],
-                outputs: [TransactionOutput(satoshis: 5_000, lockingScript: try Script(bytes: [0x51], maximumByteCount: 10))],
+                outputs: [TransactionOutput(satoshis: UInt64(fundingSatoshis), lockingScript: try Script(bytes: [0x51], maximumByteCount: 10))],
                 lockTime: 0
             )
             let graph = try BEEF(merklePaths: [], transactions: [.raw(source)], limits: WalletBEEFLimits.standard)
@@ -424,7 +512,7 @@ private actor StreamTransport: AuthenticatedTransport {
             inputs.append([
                 "sourceTxid": try source.transactionID(limits: WalletTransactionLimits.standard).displayHex,
                 "sourceVout": 0,
-                "sourceSatoshis": 5_000,
+                "sourceSatoshis": fundingSatoshis,
                 "sourceLockingScript": "51",
                 "unlockingScriptLength": 108,
             ])

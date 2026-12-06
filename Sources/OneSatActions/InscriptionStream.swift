@@ -6,6 +6,7 @@ import BSVScript
 import BSVTransaction
 import BSVWallet
 import ToolboxActions
+import ToolboxStorage
 import OneSatSweep
 
 /// OrdFS multi-transaction stream inscriptions: `inscriptions/stream.ts` and `inscribeStream`
@@ -123,8 +124,9 @@ extension Inscriptions {
     }
 
     /// `inscribeStream`: a one-chunk stream is one ordinary transaction. A longer one is a
-    /// chain of noSend transactions, each funded from the change of the one before, and the
-    /// last sends the whole chain with it.
+    /// chain of noSend transactions, each funded from the change of the one before, then sent
+    /// whole by one send-only processAction (`sendChain`). TS has the last chunk name the chain
+    /// in its own `sendWith`; hosted storage fails that with WERR_INTERNAL.
     ///
     /// The result's `txid` is the origin's and `txids` lists the chain in order. Its `tx` is the
     /// BEEF of the whole chain, as TS returns it.
@@ -251,7 +253,6 @@ extension Inscriptions {
                         noSend: true,
                         noSendChange: change,
                         knownTxids: txids,
-                        sendWith: isLast ? txids : [],
                         trustSelf: .known
                     ),
                     sign: { transaction in
@@ -301,7 +302,14 @@ extension Inscriptions {
             throw error
         }
 
-        // The chain was sent with its last chunk, so a BEEF that cannot be built only leaves
+        // Every chunk is held. One send-only call sends the chain, as the 1Color and swap
+        // stagings send theirs: hosted storage answers WERR_INTERNAL when the last chunk is a
+        // noSend that also names the chain in its own `sendWith`, which TS does.
+        if let failure = await sendChain(ctx, txids: txids) {
+            return ActionResult(actionId: origin.actionId, error: failure, txids: txids)
+        }
+
+        // The chain was sent, so a BEEF that cannot be built only leaves
         // `tx` nil, as a sent action does.
         var tx: [UInt8]?
         do {
@@ -314,6 +322,27 @@ extension Inscriptions {
             OneSatLog.error(error, "stream \(originTxid) sent; no BEEF for its result", category: "OneSatActions")
         }
         return ActionResult(txid: originTxid, tx: tx, actionId: origin.actionId, txids: txids)
+    }
+
+    /// Sends the held chain `txids` with one send-only processAction. Nil when storage sent it
+    /// (`unproven`) or took it for its monitor to send (`sending`); otherwise the error, as
+    /// `broadcast-<status>` or the call's own. Nothing is aborted after this call is made: the
+    /// chain may already be out, and a held chain can be sent again.
+    static func sendChain(_ ctx: OneSatContext, txids: [String]) async -> String? {
+        guard let last = txids.last else { return nil }
+        do {
+            let processed = try await ctx.storage.processAction(ctx.auth, StorageProcessActionRequest(
+                reference: last, isNewTx: false, isSendWith: true, rawTX: nil,
+                sendWith: txids, isNoSend: false, isDelayed: false
+            ))
+            if let failed = processed.sendWithResults.first(where: { $0.status != .unproven && $0.status != .sending }) {
+                return "broadcast-\(failed.status.rawValue)"
+            }
+            return nil
+        } catch {
+            OneSatLog.error(error, "stream \(txids.first ?? "") held; sending its chain failed", category: "OneSatActions")
+            return "broadcast-\(OneSatLog.message(error))"
+        }
     }
 
     /// `change` less the outpoints `result`'s transaction spent.

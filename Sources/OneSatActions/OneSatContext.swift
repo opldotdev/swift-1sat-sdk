@@ -133,4 +133,13 @@ public struct OneSatContext: Sendable {
     }
 
     public var deriver: WalletKeyDeriver { WalletKeyDeriver(rootKey: identity) }
+
+    /// This context with its fee cap raised to `fee` when that is higher; never lowered.
+    public func allowingFee(_ fee: Int64) -> OneSatContext {
+        guard fee > maximumFee else { return self }
+        return OneSatContext(
+            identity: identity, storage: storage, auth: auth, maximumFee: fee, chain: chain,
+            services: services, bsv21: bsv21, listings: listings, market: market
+        )
+    }
 }
