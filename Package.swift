@@ -40,11 +40,11 @@ let package = Package(
         // generic wallet a 1Sat action executes against.
         .package(
             url: "https://github.com/opldotdev/swift-sdk.git",
-            revision: "9a191f5f3979fcc60d9fd440b284f714ae26dab3"
+            revision: "d9fece6ab572539cb3d893049e7db8c0c7288680"
         ),
         .package(
             url: "https://github.com/opldotdev/swift-wallet-toolbox.git",
-            revision: "572705202e82858a9ab39ad7bfc9da698f639514"
+            revision: "b87cc405a2939adaacca4f9070e98fd4c06e6684"
         ),
         // Open Exchange's engine works in exact integers as the TS does in `bigint`. The version
         // swift-sdk pins (exact 5.7.0); SwiftPM resolves the two to the same checkout.

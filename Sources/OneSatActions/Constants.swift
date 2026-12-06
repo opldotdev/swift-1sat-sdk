@@ -69,10 +69,13 @@ public enum OneSatConstants {
     public static let p1satTokenLabelPrefix = "p bsv21 token "
     /// `MAP_PREFIX`
     public static let mapPrefix = "1PuQa7K62MiKCtssSLKy1kh56WWU7MtUR5"
-    /// Upper bound on inscription *content*. The envelope, MAP, and SIGMA
-    /// suffix sit on top of this. Storage script limit is 1 MiB, so this
-    /// leaves room for that wrapper.
-    public static let maxInscriptionBytes = 900_000
+    /// `MAX_INSCRIPTION_BYTES`: the largest inscription *content* one transaction
+    /// carries, 50 MiB. The envelope, MAP and SIGMA suffix sit on top of it.
+    ///
+    /// This is the SDK's bound, not the chain's: BSV takes far larger scripts, and the
+    /// toolbox reads any script consensus allows. A storage server may refuse a smaller
+    /// request, since `createAction` sends the locking script as hex; it says so itself.
+    public static let maxInscriptionBytes = 50 * 1024 * 1024
     /// `ONESAT_PROTOCOL` / `P1SAT_PROTOCOL` security level.
     public static let p1satProtocolSecurityLevel: UInt8 = 0
     /// Preferred default protocol name (`ONESAT_PROTOCOL`). BRC-100 names must
