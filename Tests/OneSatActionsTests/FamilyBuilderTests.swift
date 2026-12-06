@@ -207,6 +207,18 @@ final class FamilyBuilderTests: XCTestCase {
                 )
             )
         )
+        // Past the old 900 KB content cap and the old 1.1 MB script ceiling, with MAP on top.
+        let large = [UInt8](repeating: 7, count: 2 * 1024 * 1024)
+        let largePrepared = try Inscriptions.prepare(
+            identity: identity,
+            Inscriptions.Request(
+                content: large,
+                contentType: "application/octet-stream",
+                map: [("name", "large")],
+                destination: .address(ActionVectors.templateAddress)
+            )
+        )
+        XCTAssertGreaterThan(largePrepared.lockingScript.bytes.count, large.count)
         let prepared = try Inscriptions.prepare(
             identity: identity,
             Inscriptions.Request(

@@ -33,7 +33,7 @@ final class ConstantsAndDerivationTests: XCTestCase {
         XCTAssertEqual(OneSatConstants.legacyP1SatProtocolName, "p 1sat")
         XCTAssertEqual(OneSatConstants.p1satProtocolSecurityLevel, 0)
         XCTAssertEqual(OneSatConstants.lockKeyID, "lock")
-        XCTAssertEqual(OneSatConstants.maxInscriptionBytes, 900_000)
+        XCTAssertEqual(OneSatConstants.maxInscriptionBytes, 50 * 1024 * 1024)
         XCTAssertEqual(OneSatConstants.mapPrefix, "1PuQa7K62MiKCtssSLKy1kh56WWU7MtUR5")
         XCTAssertEqual(
             OneSatConstants.inputAssetLabel(basket: "1sat", id: "ab_0"),

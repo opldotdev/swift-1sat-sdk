@@ -5,8 +5,6 @@ import OneSatTemplates
 ///
 /// Field order is the script. Callers pass pairs in the same order `Object.entries` would.
 public enum MapSuffix {
-    private static let maximumByteCount = 1_100_000
-
     public static func set(_ fields: [(String, String)]) throws -> Script {
         try MAPTemplate.set(fields)
     }
@@ -16,7 +14,7 @@ public enum MapSuffix {
         guard let map, !map.isEmpty else { return lockingScript }
         return try Script(
             bytes: lockingScript.bytes + set(map).bytes,
-            maximumByteCount: maximumByteCount
+            maximumByteCount: ActionScript.maximumByteCount
         )
     }
 

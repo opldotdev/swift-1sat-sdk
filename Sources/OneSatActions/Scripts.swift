@@ -2,7 +2,9 @@ import BSVKeys
 import BSVScript
 
 enum ActionScript {
-    static let maximumByteCount = 1_100_000
+    /// The largest transaction BSV consensus accepts since Genesis, as `TemplateScript` and the
+    /// toolbox's `StorageLimits` use. Checked, never allocated.
+    static let maximumByteCount = 1_000_000_000
 
     static func payToPublicKeyHash(_ address: Address) throws -> Script {
         try Script.payToPublicKeyHash(address, maximumByteCount: maximumByteCount)

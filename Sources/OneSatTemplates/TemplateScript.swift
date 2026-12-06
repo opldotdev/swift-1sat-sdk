@@ -3,9 +3,11 @@ import BSVScript
 
 /// Shared construction limits and helpers for 1Sat script templates.
 enum TemplateScript {
-    /// Ceiling used when assembling or parsing a template script.
-    /// Matches 1sat-stack `maxScriptSizePolicy` so a 100_000-byte inscription plus envelope fits.
-    static let maximumByteCount = 1_100_000
+    /// Ceiling used when assembling or parsing a template script: the largest transaction BSV
+    /// consensus accepts since Genesis, as the toolbox's `StorageLimits` uses. A script is only
+    /// checked against it, never allocated to it, so an inscription of any size the chain takes
+    /// can be built and read.
+    static let maximumByteCount = 1_000_000_000
 
     static func empty() throws -> Script {
         try Script(bytes: [], maximumByteCount: maximumByteCount)
