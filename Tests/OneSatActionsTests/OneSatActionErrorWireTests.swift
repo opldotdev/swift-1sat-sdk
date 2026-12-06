@@ -7,7 +7,10 @@ final class OneSatActionErrorWireTests: XCTestCase {
     private let readable: [OneSatActionError] = [
         .noTransfers, .mustProvideCounterpartyOrAddress, .cannotTransferBsv20(outpoint: "ab_1"),
         .missingPayAddress, .invalidPrice, .inscriptionTooLarge(bytes: 900_001),
-        .inscriptionContentTypeInvalid, .inscriptionContentEmpty, .noRecipients, .amountMustBePositive,
+        .inscriptionTooLargeWithoutStreaming(bytes: 52_428_801),
+        .inscriptionContentTypeInvalid, .inscriptionContentEmpty, .invalidStreamChunkSize,
+        .streamingWithSigmaNotSupported, .streamingRequiresDerivedDestination, .streamOriginNoTxid,
+        .streamChunkNoTxid(index: 3), .noRecipients, .amountMustBePositive,
         .recipientMissingDestination, .servicesRequired, .tokenNotActive, .overlayValidationFailed,
         .insufficientTokens, .insufficientValidTokens, .tokensQueued, .tokenNotFound, .unvalidatedInputs,
         .fundingNotNeeded, .fundingSubmitFailed, .noBeefAvailable, .noLockRequests, .invalidSatoshis,

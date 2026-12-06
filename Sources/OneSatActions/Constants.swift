@@ -76,6 +76,18 @@ public enum OneSatConstants {
     /// toolbox reads any script consensus allows. A storage server may refuse a smaller
     /// request, since `createAction` sends the locking script as hex; it says so itself.
     public static let maxInscriptionBytes = 50 * 1024 * 1024
+    /// `DEFAULT_STREAM_CHUNK_SIZE`: the body bytes in each transaction of an OrdFS stream
+    /// inscription, 1 MiB.
+    ///
+    /// A chunk's `createAction` carries its locking script as hex and the chunk it spends as
+    /// BEEF, between three and six times the chunk size depending on how storage reads bytes.
+    /// Hosted wallet storage refuses a request over 8 MiB, which 1 MiB chunks stay well under.
+    public static let defaultStreamChunkSize = 1024 * 1024
+    /// `ORDFS_STREAM_CONTENT_TYPE`: the content type of every stream chunk after the origin.
+    public static let ordfsStreamContentType = "ordfs/stream"
+    /// `ORDFS_STREAM_PARAM`: the parameter added to the origin's content type
+    /// (`<type>; stream=ordfs`).
+    public static let ordfsStreamParam = "stream=ordfs"
     /// `ONESAT_PROTOCOL` / `P1SAT_PROTOCOL` security level.
     public static let p1satProtocolSecurityLevel: UInt8 = 0
     /// Preferred default protocol name (`ONESAT_PROTOCOL`). BRC-100 names must

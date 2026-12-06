@@ -16,19 +16,32 @@ public enum Inscriptions {
         public let destination: Destination?
         /// When true, the inscription is signed with the current BAP identity (SIGMA).
         public let signWithBAP: Bool
+        /// `stream`: inscribe as an OrdFS multi-transaction stream in chunks of
+        /// `OneSatConstants.defaultStreamChunkSize`.
+        public let stream: Bool
+        /// `streamChunkSize`: the body bytes per stream transaction. Setting it implies `stream`.
+        public let streamChunkSize: Int?
+
+        /// `wantsStreamInscription` (`inscriptions/stream.ts`): only an explicit opt-in streams,
+        /// never the content's size alone.
+        public var wantsStream: Bool { stream || streamChunkSize != nil }
 
         public init(
             content: [UInt8],
             contentType: String,
             map: [(String, String)] = [],
             destination: Destination? = nil,
-            signWithBAP: Bool = true
+            signWithBAP: Bool = true,
+            stream: Bool = false,
+            streamChunkSize: Int? = nil
         ) {
             self.content = content
             self.contentType = contentType
             self.map = map
             self.destination = destination
             self.signWithBAP = signWithBAP
+            self.stream = stream
+            self.streamChunkSize = streamChunkSize
         }
 
         public init(
@@ -36,13 +49,17 @@ public enum Inscriptions {
             contentType: String,
             map: [(String, String)] = [],
             destination: Destination? = nil,
-            signWithBAP: Bool = true
+            signWithBAP: Bool = true,
+            stream: Bool = false,
+            streamChunkSize: Int? = nil
         ) throws {
             self.content = try ActionBase64.decode(base64Content)
             self.contentType = contentType
             self.map = map
             self.destination = destination
             self.signWithBAP = signWithBAP
+            self.stream = stream
+            self.streamChunkSize = streamChunkSize
         }
     }
 
@@ -81,7 +98,7 @@ public enum Inscriptions {
             throw OneSatActionError.inscriptionContentEmpty
         }
         if request.content.count > OneSatConstants.maxInscriptionBytes {
-            throw OneSatActionError.inscriptionTooLarge(bytes: request.content.count)
+            throw OneSatActionError.inscriptionTooLargeWithoutStreaming(bytes: request.content.count)
         }
         let resolved = try ResolveDestination.resolve(
             identity: identity,
@@ -108,25 +125,7 @@ public enum Inscriptions {
         if let app = request.map.first(where: { $0.0 == "app" })?.1, !app.isEmpty {
             tags.append("app:\(app)")
         }
-        let instructions: String?
-        if let resolvedInstructions = resolved.customInstructions {
-            let name = request.map.first(where: { $0.0 == "name" })?.1
-            let counterparty: String?
-            switch resolvedInstructions.counterparty {
-            case .self: counterparty = nil
-            case .anyone: counterparty = "anyone"
-            case .publicKey(let key): counterparty = Hex.encode(key.compressedBytes)
-            }
-            instructions = OrdinalRemittance.buildCustomInstructions(
-                protocolID: resolvedInstructions.protocolID,
-                keyID: resolvedInstructions.keyID,
-                counterparty: counterparty,
-                tags: tags,
-                name: name.map { String($0.prefix(64)) }
-            )
-        } else {
-            instructions = nil
-        }
+        let instructions = Self.customInstructions(resolved, tags: tags, map: request.map)
         return PreparedInscription(
             lockingScript: lockingScript,
             tags: tags,
@@ -135,11 +134,40 @@ public enum Inscriptions {
         )
     }
 
+    /// The ordinal custom instructions for an output locked to `resolved`, or nil for a
+    /// destination the wallet did not derive.
+    static func customInstructions(
+        _ resolved: ResolvedDestination,
+        tags: [String],
+        map: [(String, String)]
+    ) -> String? {
+        guard let resolvedInstructions = resolved.customInstructions else { return nil }
+        let name = map.first(where: { $0.0 == "name" })?.1
+        let counterparty: String?
+        switch resolvedInstructions.counterparty {
+        case .self: counterparty = nil
+        case .anyone: counterparty = "anyone"
+        case .publicKey(let key): counterparty = Hex.encode(key.compressedBytes)
+        }
+        return OrdinalRemittance.buildCustomInstructions(
+            protocolID: resolvedInstructions.protocolID,
+            keyID: resolvedInstructions.keyID,
+            counterparty: counterparty,
+            tags: tags,
+            name: name.map { String($0.prefix(64)) }
+        )
+    }
+
+    /// Inscribes `request`: one transaction, or an OrdFS stream when it asks for one
+    /// (`wantsStream`).
     public static func inscribe(
         _ ctx: OneSatContext,
         _ request: Request,
         keyID: String? = nil
     ) async -> ActionResult {
+        if request.wantsStream {
+            return await inscribeStream(ctx, request, keyID: keyID)
+        }
         do {
             let prepared = try prepare(
                 identity: ctx.identity,

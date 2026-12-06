@@ -299,6 +299,14 @@ public enum TrackedAction {
         }
     }
 
+    /// Aborts an action storage holds as nosend, named by its txid, which storage accepts as the
+    /// reference of a nosend action. Best effort: storage refuses one it has sent.
+    static func abortHeld(_ ctx: OneSatContext, txid: String) async {
+        guard let reference = Data(base64Encoded: txid) else { return }
+        guard let data = try? WalletBase64Data(Array(reference)) else { return }
+        _ = try? await ctx.storage.abortAction(ctx.auth, WalletAbortActionRequest(reference: data))
+    }
+
     /// `ActionAssembler` writes `0xffffffff` on every input. CLTV unlocks need the
     /// caller sequence from the request, matched by outpoint.
     static func applyRequestedSequences(
