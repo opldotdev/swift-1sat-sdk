@@ -255,6 +255,29 @@ final class InscriptionStreamTests: XCTestCase {
         XCTAssertEqual(aborted, [txids[1], txids[0]])
     }
 
+    /// The wallet locks mid-chain: the run is cancelled, as `WalletCache` cancels it, and a
+    /// request made from a cancelled task never reaches storage. The held parts are still aborted.
+    func test_aChainCutOffByTheLockIsStillReleased() async throws {
+        let identity = try ActionVectors.identity()
+        let transport = StreamTransport(cancelCreateAt: 2)
+        let ctx = context(identity: identity, transport: transport)
+
+        let result = await Inscriptions.inscribe(
+            ctx,
+            Inscriptions.Request(
+                content: [UInt8](repeating: 7, count: 30),
+                contentType: "text/plain",
+                signWithBAP: false,
+                streamChunkSize: 10
+            )
+        )
+        XCTAssertNil(result.txid)
+        let txids = try XCTUnwrap(result.txids)
+        XCTAssertEqual(txids.count, 2)
+        let aborted = await transport.aborted
+        XCTAssertEqual(aborted, [txids[1], txids[0]])
+    }
+
     /// A 1 MB transaction costs about 105,000 sats at 100 sat/kB: past the context's flat
     /// 100,000 cap, inside the allowance for its size.
     func test_aMegabyteChunkMayPayAMegabytesFee() async throws {
@@ -370,14 +393,17 @@ private actor StreamTransport: AuthenticatedTransport {
     private(set) var sends: [[String]] = []
     private var nextReference = 0
     private let failCreateAt: Int?
+    /// The createAction that finds the run cancelled, as a wallet lock leaves it.
+    private let cancelCreateAt: Int?
     /// What each funding input holds. The change is 4,900, so the fee is this less about 4,900.
     private let fundingSatoshis: Int
 
     /// What a send-only processAction answers for each txid.
     private let sendStatus: String
 
-    init(failCreateAt: Int? = nil, fundingSatoshis: Int = 5_000, sendStatus: String = "unproven") {
+    init(failCreateAt: Int? = nil, cancelCreateAt: Int? = nil, fundingSatoshis: Int = 5_000, sendStatus: String = "unproven") {
         self.failCreateAt = failCreateAt
+        self.cancelCreateAt = cancelCreateAt
         self.fundingSatoshis = fundingSatoshis
         self.sendStatus = sendStatus
     }
@@ -395,6 +421,11 @@ private actor StreamTransport: AuthenticatedTransport {
         let args = (object?["params"] as? [Any])?[1] as? [String: Any] ?? [:]
         switch object?["method"] as? String ?? "" {
         case "createAction":
+            if creates.count == cancelCreateAt {
+                creates.append(try Self.capture(args))
+                withUnsafeCurrentTask { $0?.cancel() }
+                throw CancellationError()
+            }
             if creates.count == failCreateAt {
                 creates.append(try Self.capture(args))
                 return try envelope(id: id, error: "storage refused the action")
@@ -417,6 +448,8 @@ private actor StreamTransport: AuthenticatedTransport {
             let rows = sendWith.isEmpty ? [] : (sendWith + [txid]).map { ["txid": $0, "status": "unproven"] }
             return try envelope(id: id, result: ["sendWithResults": rows])
         case "abortAction":
+            // A request from a cancelled task never leaves the device.
+            try Task.checkCancellation()
             aborted.append(args["reference"] as? String ?? "")
             return try envelope(id: id, result: ["aborted": true])
         default:
