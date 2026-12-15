@@ -1,4 +1,5 @@
 import BigInt
+import BSVCore
 import BSVScript
 import OneSatTemplates
 
@@ -117,11 +118,7 @@ public struct AMMPool: Equatable, Sendable {
     }
 
     static func hex(_ bytes: [UInt8]) -> String {
-        let digits = Array("0123456789abcdef".utf8)
-        var out: [UInt8] = []
-        out.reserveCapacity(bytes.count * 2)
-        for byte in bytes { out += [digits[Int(byte >> 4)], digits[Int(byte & 0x0f)]] }
-        return String(decoding: out, as: UTF8.self)
+        Hex.encode(bytes)
     }
 
     /// `isHex(s, n)`: exactly `n` bytes of lowercase hex.
