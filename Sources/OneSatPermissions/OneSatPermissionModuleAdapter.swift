@@ -500,7 +500,7 @@ public struct OneSatPermissionModuleAdapter: PermissionModuleHandling, Sendable 
             if let recipient = p2pkhRecipient(from: suffix, network: network) {
                 details.append(.init(label: "Recipient", value: recipient))
             }
-            details.append(.init(label: "Recipient script", value: hex(suffix)))
+            details.append(.init(label: "Recipient script", value: Hex.encode(suffix)))
         } else {
             details.append(.init(label: "Recipient script", value: "None (data-only)"))
         }
@@ -548,12 +548,12 @@ public struct OneSatPermissionModuleAdapter: PermissionModuleHandling, Sendable 
             details.append(.init(label: "Recipient", value: recipient))
         }
         if lockingScript.count <= 128 {
-            details.append(.init(label: "Locking script", value: hex(lockingScript)))
+            details.append(.init(label: "Locking script", value: Hex.encode(lockingScript)))
         } else {
             details.append(.init(label: "Locking script bytes", value: String(lockingScript.count)))
             details.append(.init(
                 label: "Locking script SHA-256",
-                value: hex(BSVHashing.sha256(lockingScript).bytes)
+                value: Hex.encode(BSVHashing.sha256(lockingScript).bytes)
             ))
         }
         return details
@@ -594,10 +594,6 @@ public struct OneSatPermissionModuleAdapter: PermissionModuleHandling, Sendable 
               let bytes = script.publicKeyHash,
               let hash = try? Hash160(bytes) else { return nil }
         return Address(publicKeyHash: hash, network: network).description
-    }
-
-    private static func hex(_ bytes: [UInt8]) -> String {
-        bytes.map { String(format: "%02x", $0) }.joined()
     }
 
     private static func canonicalOutpoint(_ value: String) -> String {

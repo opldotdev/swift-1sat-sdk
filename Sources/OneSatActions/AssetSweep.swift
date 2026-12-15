@@ -230,9 +230,10 @@ public enum AssetSweep {
     /// last. Equal values keep their order, so a uniform list splits like ``batches(_:size:)``.
     static func fundingBatches(_ outputs: [ScannedOutput], size: Int = batchSize) -> [[ScannedOutput]] {
         precondition(size > 0, "batch size must be positive")
-        var rest = outputs.enumerated().sorted {
+        // A slice, so taking from either end never shifts what is left.
+        var rest = ArraySlice(outputs.enumerated().sorted {
             ($0.element.satoshis, $0.offset) < ($1.element.satoshis, $1.offset)
-        }
+        })
         var result: [[ScannedOutput]] = []
         while !rest.isEmpty {
             var taken = [rest.removeLast()]

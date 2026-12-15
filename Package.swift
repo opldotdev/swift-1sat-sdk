@@ -62,6 +62,7 @@ let package = Package(
         .target(
             name: "OneSatSweep",
             dependencies: [
+                .product(name: "BSVCore", package: "swift-sdk"),
                 .product(name: "BSVKeys", package: "swift-sdk"),
                 .product(name: "BSVScript", package: "swift-sdk"),
                 .product(name: "BSVTransaction", package: "swift-sdk"),
@@ -103,8 +104,6 @@ let package = Package(
             name: "OneSatClient",
             dependencies: [
                 "OneSatSweep",
-                .product(name: "BSVKeys", package: "swift-sdk"),
-                .product(name: "BSVScript", package: "swift-sdk"),
                 .product(name: "ToolboxCore", package: "swift-wallet-toolbox"),
                 .product(name: "ToolboxServices", package: "swift-wallet-toolbox"),
             ]
@@ -190,7 +189,10 @@ let package = Package(
                 "OneSatTemplates",
                 .product(name: "BigInt", package: "BigInt"),
                 .product(name: "BSVCore", package: "swift-sdk"),
+                .product(name: "BSVCrypto", package: "swift-sdk"),
+                .product(name: "BSVInterpreter", package: "swift-sdk"),
                 .product(name: "BSVKeys", package: "swift-sdk"),
+                .product(name: "BSVScript", package: "swift-sdk"),
                 .product(name: "BSVTransaction", package: "swift-sdk"),
                 .product(name: "BSVWallet", package: "swift-sdk"),
                 .product(name: "ToolboxActions", package: "swift-wallet-toolbox"),
