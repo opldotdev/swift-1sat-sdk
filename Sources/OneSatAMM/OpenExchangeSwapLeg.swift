@@ -306,7 +306,11 @@ public enum OpenExchangeSwapLeg {
 
     // MARK: - Sizing
 
-    static func varIntSize(_ n: Int) -> Int { n < 0xfd ? 1 : n <= 0xffff ? 3 : n <= 0xffff_ffff ? 5 : 9 }
+    static func varIntSize(_ n: Int) -> Int {
+        // `swapTxSize` is public; a negative count keeps its old one-byte width instead of trapping.
+        guard n >= 0 else { return 1 }
+        return CompactSize.encodedLength(of: UInt64(n))
+    }
 
     /// `swapTxSize`: the leg's size with `takerInputs` P2PKH inputs (and the change output).
     public static func swapTxSize(_ plan: AMMSwapPlan, takerInputs: Int, withChange: Bool = false) throws -> Int {
