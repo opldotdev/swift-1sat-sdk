@@ -35,40 +35,22 @@ final class OpnsClientTests: XCTestCase {
     private let baseURL = URL(string: "https://api.1sat.app")!
     private let outpoint = String(repeating: "a", count: 64) + "_0"
 
-    func test_originURLPinsTheUnencodedName() {
-        XCTAssertEqual(
-            OpnsClient.originURL(name: "alice", baseURL: baseURL).absoluteString,
-            "https://api.1sat.app/1sat/opns/origin/alice"
-        )
-    }
-
-    func test_originURLPercentEncodesASpace() {
-        XCTAssertEqual(
-            OpnsClient.originURL(name: "a lice", baseURL: baseURL).absoluteString,
-            "https://api.1sat.app/1sat/opns/origin/a%20lice"
-        )
-    }
-
-    func test_originURLPercentEncodesASlash() {
-        XCTAssertEqual(
-            OpnsClient.originURL(name: "a/lice", baseURL: baseURL).absoluteString,
-            "https://api.1sat.app/1sat/opns/origin/a%2Flice"
-        )
-    }
-
-    func test_originURLPercentEncodesAPlus() {
-        XCTAssertEqual(
-            OpnsClient.originURL(name: "a+lice", baseURL: baseURL).absoluteString,
-            "https://api.1sat.app/1sat/opns/origin/a%2Blice"
-        )
-    }
-
-    func test_originURLTrimsOneTrailingSlashFromTheBase() {
+    /// The name is one percent-encoded path segment, and one trailing slash on the base is dropped.
+    func test_originURLPinsTheEncodedName() {
         let slashed = URL(string: "https://api.1sat.app/")!
-        XCTAssertEqual(
-            OpnsClient.originURL(name: "alice", baseURL: slashed).absoluteString,
-            "https://api.1sat.app/1sat/opns/origin/alice"
-        )
+        let cases: [(label: String, name: String, base: URL, expected: String)] = [
+            ("plain name", "alice", baseURL, "https://api.1sat.app/1sat/opns/origin/alice"),
+            ("space", "a lice", baseURL, "https://api.1sat.app/1sat/opns/origin/a%20lice"),
+            ("slash", "a/lice", baseURL, "https://api.1sat.app/1sat/opns/origin/a%2Flice"),
+            ("plus", "a+lice", baseURL, "https://api.1sat.app/1sat/opns/origin/a%2Blice"),
+            ("trailing slash on base", "alice", slashed, "https://api.1sat.app/1sat/opns/origin/alice"),
+        ]
+
+        for row in cases {
+            XCTAssertEqual(
+                OpnsClient.originURL(name: row.name, baseURL: row.base).absoluteString, row.expected, row.label
+            )
+        }
     }
 
     func test_mineURLPinsTheRoute() {
